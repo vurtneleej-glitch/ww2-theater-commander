@@ -1,0 +1,103 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: #243b2e;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #0b120e;
+    color: #d8e6dc;
+    font-family: 'JetBrains Mono', 'Fira Code', 'Noto Sans Mono CJK SC', 'Consolas', monospace;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #0b120e;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #243b2e;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #345542;
+  }
+}
+
+/* Subtle CRT scanline & vignette overlay for war-room terminal feel */
+.crt-surface {
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.012) 0px,
+      rgba(255, 255, 255, 0.012) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+}
+
+.terminal-panel {
+  background-color: #111c16;
+  border: 1px solid #243b2e;
+}
+
+.terminal-divider {
+  border-color: #243b2e;
+}
+
+.dashed-route-anim {
+  animation: route-dash-flow 1.4s linear infinite;
+}
+
+@keyframes route-dash-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.radio-pulse {
+  animation: radio-blink 1.1s steps(2, start) infinite;
+}
+
+@keyframes radio-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.telegraph-new {
+  animation: telegraph-flash 0.55s ease-out;
+}
+
+@keyframes telegraph-flash {
+  0% {
+    background-color: rgba(229, 169, 60, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
