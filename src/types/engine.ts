@@ -103,6 +103,13 @@ export interface NavalTaskForce {
   generalId: string;
   ships: ShipUnit[];
   intelLevel: 0 | 1 | 2 | 3;
+  // Phase 2 runtime state (optional so ScenarioConfig stays minimal)
+  cargoLoaded?: number;
+  bombardTicksRemaining?: number;
+  bombardTargetNodeId?: string;
+  strikeTargetNodeId?: string;
+  inCombat?: boolean;
+  detachedFromId?: string;
 }
 
 export interface LandUnit {
@@ -121,6 +128,9 @@ export interface LandUnit {
   fatigue: number;
   generalId: string;
   intelLevel: 0 | 1 | 2 | 3;
+  // Phase 2 runtime state (optional so ScenarioConfig stays minimal)
+  supplied?: boolean;
+  supplySourceNodeId?: string;
 }
 
 export interface PendingOrder {
@@ -210,4 +220,25 @@ export interface WeatherModifier {
   reconClarityDelta: number;
   extraFatiguePer6Hours: number;
   radioDelayMultiplier: number;
+}
+
+export type AutoPauseEventType =
+  | 'FIRST_CONTACT'
+  | 'KEY_NODE_UNDER_ATTACK'
+  | 'LOW_SUPPLY'
+  | 'HQ_DIRECTIVE';
+
+export interface AutoPauseTrigger {
+  type: AutoPauseEventType;
+  title: string;
+  detail: string;
+  nodeId?: string;
+  unitId?: string;
+}
+
+export interface SimLogEntry {
+  category: TelegraphCategory;
+  tag: string;
+  text: string;
+  priority: TelegraphMessage['priority'];
 }

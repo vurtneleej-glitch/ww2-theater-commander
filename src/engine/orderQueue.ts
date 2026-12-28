@@ -185,7 +185,8 @@ export function advanceLandMovementTick(
 
 export function applyOrderToNavalForce(
   tf: NavalTaskForce,
-  order: PendingOrder
+  order: PendingOrder,
+  nodesById?: Record<string, MapNode>
 ): NavalTaskForce {
   const missionMap: Record<string, NavalMission> = {
     MOVE: 'MOVE',
@@ -198,6 +199,50 @@ export function applyOrderToNavalForce(
     IDLE: 'IDLE',
   };
   const nextMission = missionMap[order.orderType] ?? 'MOVE';
+  const targetNode = order.targetNodeId && nodesById ? nodesById[order.targetNodeId] : undefined;
+
+  if (nextMission === 'BOMBARD') {
+    if (targetNode && !isNavalPassable(targetNode)) {
+      // Coastal bombardment against a land node: remain at current anchorage and fire for 2 hours (8 ticks)
+      return {
+        ...tf,
+        targetNodeId: undefined,
+        travelProgress: 0,
+        mission: 'BOMBARD',
+        bombardTargetNodeId: targetNode.id,
+        bombardTicksRemaining: 8,
+      };
+    }
+    if (order.targetNodeId && order.targetNodeId !== tf.nodeId) {
+      return {
+        ...tf,
+        targetNodeId: order.targetNodeId,
+        travelProgress: 0,
+        mission: 'BOMBARD',
+        bombardTargetNodeId: undefined,
+        bombardTicksRemaining: 8,
+      };
+    }
+    return {
+      ...tf,
+      targetNodeId: undefined,
+      travelProgress: 0,
+      mission: 'BOMBARD',
+      bombardTargetNodeId: undefined,
+      bombardTicksRemaining: 8,
+    };
+  }
+
+  if (nextMission === 'AIR_STRIKE') {
+    // Designate strike target without forcing carriers onto hostile/land nodes
+    return {
+      ...tf,
+      targetNodeId: undefined,
+      travelProgress: 0,
+      mission: 'AIR_STRIKE',
+      strikeTargetNodeId: order.targetNodeId,
+    };
+  }
 
   if (order.targetNodeId && order.targetNodeId !== tf.nodeId) {
     return {
@@ -205,6 +250,9 @@ export function applyOrderToNavalForce(
       targetNodeId: order.targetNodeId,
       travelProgress: 0,
       mission: nextMission,
+      bombardTicksRemaining: undefined,
+      bombardTargetNodeId: undefined,
+      strikeTargetNodeId: undefined,
     };
   }
 
@@ -213,6 +261,9 @@ export function applyOrderToNavalForce(
     targetNodeId: undefined,
     travelProgress: 0,
     mission: nextMission,
+    bombardTicksRemaining: undefined,
+    bombardTargetNodeId: undefined,
+    strikeTargetNodeId: undefined,
   };
 }
 

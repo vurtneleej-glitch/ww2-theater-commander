@@ -10,6 +10,13 @@ import {
   rollWeather,
   TICKS_PER_DAY,
 } from '../engine/clock';
+import { stepLandCombatCycle } from '../engine/landSim';
+import {
+  detachDamagedShips,
+  stepNavalCombatWave,
+  stepNavalDamageControlTick,
+  updateFogOfWar,
+} from '../engine/navalSim';
 import {
   advanceLandMovementTick,
   advanceNavalMovementTick,
@@ -19,8 +26,14 @@ import {
   createPendingOrder,
   queueOrReplaceOrder,
 } from '../engine/orderQueue';
+import {
+  computeFactionSupplyMap,
+  stepLandSupplyNetwork,
+  stepNavalLogisticsTick,
+} from '../engine/supplyNet';
 import type {
   AutoPauseSettings,
+  AutoPauseTrigger,
   Faction,
   GameSpeed,
   General,
@@ -29,6 +42,7 @@ import type {
   NavalTaskForce,
   PendingOrder,
   ScenarioConfig,
+  SimLogEntry,
   TelegraphCategory,
   TelegraphMessage,
   WeatherType,
@@ -98,6 +112,8 @@ interface GameState {
   pendingOrders: PendingOrder[];
   telegraphLog: TelegraphMessage[];
   autoPause: AutoPauseSettings;
+  seenEnemyIds: string[];
+  lastAutoPause: AutoPauseTrigger | null;
 
   // UI Selection
   selectedNodeId: string | null;
@@ -123,6 +139,8 @@ interface GameState {
   setOrderDraft: (draft: OrderDraftMode) => void;
   setTelegraphFilter: (filter: 'ALL' | TelegraphCategory) => void;
   toggleAutoPause: (key: keyof AutoPauseSettings) => void;
+  dismissAutoPause: () => void;
+  triggerHqDirectivePause: (title: string, detail: string) => void;
 
   issueOrder: (params: {
     unitId: string;
@@ -132,6 +150,7 @@ interface GameState {
     summaryLabel: string;
   }) => void;
   cancelOrder: (unitId: string) => void;
+  detachDamagedFromTaskForce: (taskForceId: string) => void;
   appendTelegraph: (
     category: TelegraphCategory,
     tag: string,
@@ -176,6 +195,22 @@ function buildInitialTelegraphs(
   ];
 }
 
+function shouldAutoPauseForTrigger(
+  trigger: AutoPauseTrigger,
+  autoPause: AutoPauseSettings
+): boolean {
+  switch (trigger.type) {
+    case 'FIRST_CONTACT':
+      return autoPause.firstContact;
+    case 'KEY_NODE_UNDER_ATTACK':
+      return autoPause.keyNodeUnderAttack;
+    case 'LOW_SUPPLY':
+      return autoPause.lowSupply;
+    case 'HQ_DIRECTIVE':
+      return autoPause.hqDirective;
+  }
+}
+
 export const useGameStore = create<GameState>()(
   persist(
     (set, get) => ({
@@ -199,6 +234,8 @@ export const useGameStore = create<GameState>()(
       pendingOrders: [],
       telegraphLog: [],
       autoPause: DEFAULT_AUTO_PAUSE,
+      seenEnemyIds: [],
+      lastAutoPause: null,
 
       selectedNodeId: null,
       selectedUnitId: null,
@@ -210,8 +247,26 @@ export const useGameStore = create<GameState>()(
         const scenario = getScenarioById(scenarioId) ?? SCENARIOS[0];
         const clonedNodes = deepClone(scenario.nodes);
         const clonedGenerals = deepClone(scenario.generals);
-        const clonedNaval = deepClone(scenario.navalForces);
-        const clonedLand = deepClone(scenario.landUnits);
+        const clonedNaval = deepClone(scenario.navalForces).map((tf) => ({
+          ...tf,
+          cargoLoaded: tf.cargoLoaded ?? 0,
+          inCombat: false,
+          intelLevel: tf.faction === faction ? (3 as const) : tf.intelLevel,
+        }));
+
+        const supplyMaps: Record<Faction, Record<string, string>> = {
+          ALLIES: computeFactionSupplyMap(clonedNodes, 'ALLIES'),
+          AXIS: computeFactionSupplyMap(clonedNodes, 'AXIS'),
+        };
+        const clonedLand = deepClone(scenario.landUnits).map((u) => {
+          const sourceId = supplyMaps[u.faction][u.nodeId];
+          return {
+            ...u,
+            supplied: Boolean(sourceId),
+            supplySourceNodeId: sourceId,
+            intelLevel: u.faction === faction ? (3 as const) : u.intelLevel,
+          };
+        });
 
         // Select first friendly naval force or land unit for immediate command readiness
         const firstFriendlyNaval = clonedNaval.find((tf) => tf.faction === faction);
@@ -240,6 +295,8 @@ export const useGameStore = create<GameState>()(
           commandAuthority: 60,
           pendingOrders: [],
           telegraphLog: buildInitialTelegraphs(scenario, faction, initialWeather),
+          seenEnemyIds: [],
+          lastAutoPause: null,
           selectedNodeId: initialNodeId,
           selectedUnitId: initialUnitId,
           selectedUnitType: initialUnitType,
@@ -249,7 +306,7 @@ export const useGameStore = create<GameState>()(
       },
 
       returnToSelector: () => {
-        set({ inGame: false, orderDraft: null });
+        set({ inGame: false, orderDraft: null, lastAutoPause: null });
       },
 
       resetScenario: () => {
@@ -266,7 +323,7 @@ export const useGameStore = create<GameState>()(
         if (nextSpeed === 0) {
           set({ speed: 0 });
         } else {
-          set({ speed: nextSpeed, lastActiveSpeed: nextSpeed });
+          set({ speed: nextSpeed, lastActiveSpeed: nextSpeed, lastAutoPause: null });
         }
       },
 
@@ -274,7 +331,7 @@ export const useGameStore = create<GameState>()(
         const { speed, lastActiveSpeed, ironmanMode, scenario, tick } = get();
         if (ironmanMode || !scenario) return;
         if (speed === 0) {
-          set({ speed: lastActiveSpeed });
+          set({ speed: lastActiveSpeed, lastAutoPause: null });
         } else {
           set({ speed: 0 });
           const ts = formatMilitaryTime(scenario.startDateISO, tick);
@@ -312,19 +369,38 @@ export const useGameStore = create<GameState>()(
       },
 
       toggleDayNightManual: () => {
-        const { scenario, tick } = get();
-        if (!scenario) return;
+        const state = get();
+        if (!state.scenario) return;
         // Jump +12 hours (48 ticks) to preview day/night window switch cleanly
         const deltaTicks = TICKS_PER_DAY / 2;
-        const nextTick = tick + deltaTicks;
-        const nextIsDay = isDaytime(scenario.startDateISO, nextTick);
-        set({ tick: nextTick });
-        get().appendTelegraph(
+        const nextTick = state.tick + deltaTicks;
+        const nextIsDay = isDaytime(state.scenario.startDateISO, nextTick);
+        const fogRes = updateFogOfWar({
+          nodes: state.nodes,
+          navalForces: state.navalForces,
+          landUnits: state.landUnits,
+          enabledDomains: state.scenario.enabledDomains,
+          weather: state.weather,
+          isDay: nextIsDay,
+          playerFaction: state.playerFaction,
+          decayThisTick: false,
+          seenEnemyIds: state.seenEnemyIds,
+        });
+        const newMsg = makeTelegraph(
+          state.scenario.startDateISO,
+          nextTick,
           'HQ',
           nextIsDay ? '【昼间窗口】' : '【夜间窗口】',
           `已手动切换至${nextIsDay ? '昼间（06:00–18:00 航空侦察与空袭窗口）' : '夜间（18:00–06:00 炮雷夜战与抢滩窗口）'}。`,
           'AMBER'
         );
+        set({
+          tick: nextTick,
+          navalForces: fogRes.navalForces,
+          landUnits: fogRes.landUnits,
+          seenEnemyIds: fogRes.seenEnemyIds,
+          telegraphLog: [newMsg, ...state.telegraphLog].slice(0, 120),
+        });
       },
 
       advanceTick: () => {
@@ -335,6 +411,15 @@ export const useGameStore = create<GameState>()(
         const nextTick = prevTick + 1;
         const startISO = state.scenario.startDateISO;
         const newMessages: TelegraphMessage[] = [];
+        const allAutoPauses: AutoPauseTrigger[] = [];
+
+        const pushLogs = (entries: SimLogEntry[]) => {
+          for (const entry of entries) {
+            newMessages.push(
+              makeTelegraph(startISO, nextTick, entry.category, entry.tag, entry.text, entry.priority)
+            );
+          }
+        };
 
         // Day/night window transition check
         const prevDay = isDaytime(startISO, prevTick);
@@ -356,7 +441,8 @@ export const useGameStore = create<GameState>()(
 
         // Weighted weather rotation every 6 game hours (24 ticks)
         let nextWeather = state.weather;
-        if (nextTick > 0 && nextTick % 24 === 0) {
+        const isSixHourCycle = nextTick > 0 && nextTick % 24 === 0;
+        if (isSixHourCycle) {
           const rolled = rollWeather(state.scenario.weatherWeights);
           if (rolled !== state.weather) {
             nextWeather = rolled;
@@ -374,12 +460,18 @@ export const useGameStore = create<GameState>()(
           }
         }
 
-        // Execute due orders from orderQueue
-        const nodesById: Record<string, MapNode> = {};
-        for (const n of state.nodes) {
-          nodesById[n.id] = n;
-        }
+        const generalsById: Record<string, General> = {};
+        for (const g of state.generals) generalsById[g.id] = g;
 
+        let nextNodes = state.nodes;
+        const buildNodesById = (nodeList: MapNode[]) => {
+          const map: Record<string, MapNode> = {};
+          for (const n of nodeList) map[n.id] = n;
+          return map;
+        };
+        let nodesById = buildNodesById(nextNodes);
+
+        // Execute due orders from orderQueue
         const dueOrders: PendingOrder[] = [];
         const remainingOrders: PendingOrder[] = [];
         for (const order of state.pendingOrders) {
@@ -392,6 +484,7 @@ export const useGameStore = create<GameState>()(
 
         let nextNaval = state.navalForces;
         let nextLand = state.landUnits;
+        let nextSeenEnemyIds = state.seenEnemyIds;
 
         if (dueOrders.length > 0) {
           nextNaval = nextNaval.map((tf) => ({ ...tf }));
@@ -401,7 +494,7 @@ export const useGameStore = create<GameState>()(
             if (order.unitType === 'NAVY') {
               const idx = nextNaval.findIndex((tf) => tf.id === order.unitId);
               if (idx !== -1) {
-                const updatedTf = applyOrderToNavalForce(nextNaval[idx], order);
+                const updatedTf = applyOrderToNavalForce(nextNaval[idx], order, nodesById);
                 nextNaval[idx] = updatedTf;
                 const destName = order.targetNodeId
                   ? nodesById[order.targetNodeId]?.name ?? order.targetNodeId
@@ -440,7 +533,7 @@ export const useGameStore = create<GameState>()(
           }
         }
 
-        // Phase 1 smooth edge movement progression (no Phase 2 combat/damage/supply yet)
+        // Smooth edge movement progression
         nextNaval = nextNaval.map((tf) => {
           if (!tf.targetNodeId) return tf;
           const { updated, arrivedNode } = advanceNavalMovementTick(tf, nodesById);
@@ -451,7 +544,7 @@ export const useGameStore = create<GameState>()(
                 nextTick,
                 'NAVAL',
                 '【航渡抵达】',
-                `${tf.name} 已抵达【${arrivedNode.name}】，转入待命警戒状态。`
+                `${tf.name} 已抵达【${arrivedNode.name}】${updated.mission === 'BOMBARD' ? '，准备执行沿岸炮击。' : updated.mission === 'UNLOAD' ? '，准备抢滩卸货。' : updated.mission === 'LOAD' ? '，准备靠港装货。' : '，转入待命警戒状态。'}`
               )
             );
           }
@@ -468,12 +561,129 @@ export const useGameStore = create<GameState>()(
                 nextTick,
                 'LAND',
                 '【机动抵达】',
-                `${unit.name} 已开进【${arrivedNode.name}】，正在建立临时通信点。`
+                `${unit.name} 已开进【${arrivedNode.name}】，正在展开阵地部署。`
               )
             );
           }
           return updated;
         });
+
+        // Every tick (15 min): Naval LOAD/UNLOAD logistics & fuel consumption
+        const navalLogRes = stepNavalLogisticsTick({
+          nodes: nextNodes,
+          navalForces: nextNaval,
+          playerFaction: state.playerFaction,
+        });
+        nextNodes = navalLogRes.nodes;
+        nextNaval = navalLogRes.navalForces;
+        pushLogs(navalLogRes.logs);
+
+        // Every 2 ticks (30 min): Naval combat wave (air strikes, surface gun/torpedo, coastal bombardment)
+        if (nextTick % 2 === 0) {
+          const combatRes = stepNavalCombatWave({
+            nodes: nextNodes,
+            navalForces: nextNaval,
+            landUnits: nextLand,
+            generalsById,
+            enabledDomains: state.scenario.enabledDomains,
+            weather: nextWeather,
+            isDay: nextDay,
+            playerFaction: state.playerFaction,
+            seenEnemyIds: nextSeenEnemyIds,
+          });
+          nextNodes = combatRes.nodes;
+          nextNaval = combatRes.navalForces;
+          nextLand = combatRes.landUnits;
+          nextSeenEnemyIds = combatRes.seenEnemyIds;
+          pushLogs(combatRes.logs);
+          allAutoPauses.push(...combatRes.autoPauses);
+        }
+
+        // Every tick (15 min): Per-ship damage control (hull loss from fire/flooding, DC firefighting, speed loss)
+        const dcRes = stepNavalDamageControlTick({
+          navalForces: nextNaval,
+          generalsById,
+          playerFaction: state.playerFaction,
+        });
+        nextNaval = dcRes.navalForces;
+        pushLogs(dcRes.logs);
+
+        // Every 24 ticks (6 game hours): Land BFS supply network + land tug-of-war + runway repair
+        if (isSixHourCycle) {
+          const supplyRes = stepLandSupplyNetwork({
+            nodes: nextNodes,
+            landUnits: nextLand,
+            playerFaction: state.playerFaction,
+          });
+          nextNodes = supplyRes.nodes;
+          nextLand = supplyRes.landUnits;
+          pushLogs(supplyRes.logs);
+          allAutoPauses.push(...supplyRes.autoPauses);
+
+          const landRes = stepLandCombatCycle({
+            nodes: nextNodes,
+            landUnits: nextLand,
+            generalsById,
+            weather: nextWeather,
+            playerFaction: state.playerFaction,
+          });
+          nextNodes = landRes.nodes;
+          nextLand = landRes.landUnits;
+          pushLogs(landRes.logs);
+          allAutoPauses.push(...landRes.autoPauses);
+        }
+
+        // Every tick: Refresh Fog of War recon (decays 1 level every 6 game hours)
+        const fogRes = updateFogOfWar({
+          nodes: nextNodes,
+          navalForces: nextNaval,
+          landUnits: nextLand,
+          enabledDomains: state.scenario.enabledDomains,
+          weather: nextWeather,
+          isDay: nextDay,
+          playerFaction: state.playerFaction,
+          decayThisTick: isSixHourCycle,
+          seenEnemyIds: nextSeenEnemyIds,
+        });
+        nextNaval = fogRes.navalForces;
+        nextLand = fogRes.landUnits;
+        nextSeenEnemyIds = fogRes.seenEnemyIds;
+        pushLogs(fogRes.logs);
+        allAutoPauses.push(...fogRes.autoPauses);
+
+        // Check player-configurable auto-pause triggers (PRD Section 2.3)
+        let nextSpeed = state.speed;
+        let nextLastAutoPause = state.lastAutoPause;
+        const matchedPause = allAutoPauses.find((trigger) =>
+          shouldAutoPauseForTrigger(trigger, state.autoPause)
+        );
+        if (matchedPause) {
+          if (!state.ironmanMode) {
+            nextSpeed = 0;
+            nextLastAutoPause = matchedPause;
+            newMessages.push(
+              makeTelegraph(
+                startISO,
+                nextTick,
+                'URGENT',
+                '【自动暂停】',
+                `触发暂停规则（${matchedPause.type}）：${matchedPause.title}`,
+                'URGENT'
+              )
+            );
+          } else {
+            newMessages.push(
+              makeTelegraph(
+                startISO,
+                nextTick,
+                'URGENT',
+                '【铁人告警】',
+                `触发（${matchedPause.type}）：${matchedPause.title}（铁人模式不暂停）`,
+                'URGENT'
+              )
+            );
+          }
+        }
 
         const mergedLog =
           newMessages.length > 0
@@ -483,9 +693,13 @@ export const useGameStore = create<GameState>()(
         set({
           tick: nextTick,
           weather: nextWeather,
+          speed: nextSpeed,
+          nodes: nextNodes,
           pendingOrders: remainingOrders,
           navalForces: nextNaval,
           landUnits: nextLand,
+          seenEnemyIds: nextSeenEnemyIds,
+          lastAutoPause: nextLastAutoPause,
           telegraphLog: mergedLog,
         });
       },
@@ -516,6 +730,34 @@ export const useGameStore = create<GameState>()(
         set((state) => ({
           autoPause: { ...state.autoPause, [key]: !state.autoPause[key] },
         }));
+      },
+
+      dismissAutoPause: () => {
+        set({ lastAutoPause: null });
+      },
+
+      triggerHqDirectivePause: (title, detail) => {
+        const state = get();
+        if (!state.scenario) return;
+        const trigger: AutoPauseTrigger = {
+          type: 'HQ_DIRECTIVE',
+          title,
+          detail,
+        };
+        const msg = makeTelegraph(
+          state.scenario.startDateISO,
+          state.tick,
+          'URGENT',
+          '【统帅部急电】',
+          `${title}：${detail}`,
+          'URGENT'
+        );
+        const shouldPause = !state.ironmanMode && shouldAutoPauseForTrigger(trigger, state.autoPause);
+        set({
+          speed: shouldPause ? 0 : state.speed,
+          lastAutoPause: shouldPause ? trigger : state.lastAutoPause,
+          telegraphLog: [msg, ...state.telegraphLog].slice(0, 120),
+        });
       },
 
       issueOrder: ({ unitId, unitType, orderType, targetNodeId, summaryLabel }) => {
@@ -591,6 +833,55 @@ export const useGameStore = create<GameState>()(
         });
       },
 
+      detachDamagedFromTaskForce: (taskForceId) => {
+        const state = get();
+        if (!state.scenario) return;
+        const targetIdx = state.navalForces.findIndex((tf) => tf.id === taskForceId);
+        if (targetIdx === -1) return;
+
+        const tf = state.navalForces[targetIdx];
+        if (tf.faction !== state.playerFaction) return;
+
+        const nodesById: Record<string, MapNode> = {};
+        for (const n of state.nodes) nodesById[n.id] = n;
+
+        const { updatedOriginal, detachedForce, reason } = detachDamagedShips(tf, nodesById);
+        if (!detachedForce) {
+          const msg = makeTelegraph(
+            state.scenario.startDateISO,
+            state.tick,
+            'NAVAL',
+            '【分离受阻】',
+            reason ?? `${tf.name} 当前无需分离重伤舰船。`,
+            'NORMAL'
+          );
+          set({ telegraphLog: [msg, ...state.telegraphLog].slice(0, 120) });
+          return;
+        }
+
+        const nextNaval = [...state.navalForces];
+        nextNaval[targetIdx] = updatedOriginal;
+        nextNaval.push(detachedForce);
+
+        const destName = detachedForce.targetNodeId
+          ? nodesById[detachedForce.targetNodeId]?.name ?? detachedForce.targetNodeId
+          : '原地整修';
+        const names = detachedForce.ships.map((s) => s.name).join('、');
+        const msg = makeTelegraph(
+          state.scenario.startDateISO,
+          state.tick,
+          'NAVAL',
+          '【分离重伤舰】',
+          `${tf.name} 已分离重伤舰只（${names}）组成 ${detachedForce.name}，立即脱离交战向【${destName}】撤离（损管效率翻倍）。`,
+          'AMBER'
+        );
+
+        set({
+          navalForces: nextNaval,
+          telegraphLog: [msg, ...state.telegraphLog].slice(0, 120),
+        });
+      },
+
       appendTelegraph: (category, tag, text, priority = 'NORMAL') => {
         const { scenario, tick, telegraphLog } = get();
         if (!scenario) return;
@@ -599,7 +890,7 @@ export const useGameStore = create<GameState>()(
       },
     }),
     {
-      name: 'ww2-theater-commander-phase1',
+      name: 'ww2-theater-commander-phase2',
       partialize: (state) => ({
         autoPause: state.autoPause,
         activeScenarioId: state.activeScenarioId,

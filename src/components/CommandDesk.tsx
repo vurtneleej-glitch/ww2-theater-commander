@@ -1,12 +1,14 @@
 import { useEffect, useMemo } from 'react';
 import { NODE_TYPE_LABELS, TERRAIN_TABLE, TRAIT_LABELS, WEATHER_TABLE } from '../data/terrainTable';
 import { formatMilitaryTime, MINUTES_PER_TICK } from '../engine/clock';
+import { canDetachDamagedShips, isShipHeavilyDamaged } from '../engine/navalSim';
 import {
   getNavalTaskForceSpeedKnots,
   getOrderProgress,
   isLandPassable,
   isNavalPassable,
 } from '../engine/orderQueue';
+import { getTaskForceCargoCapacity, getTaskForceCargoLoaded } from '../engine/supplyNet';
 import { useGameStore } from '../store/useGameStore';
 import type { NavalTaskForce, LandUnit, MapNode } from '../types/engine';
 
@@ -20,11 +22,11 @@ interface MenuCommandDef {
 
 const NAVAL_COMMANDS: MenuCommandDef[] = [
   { key: '1', orderType: 'MOVE', label: '全速转场机动', hint: '选择相邻海域节点', needsTarget: true },
-  { key: '2', orderType: 'PATROL', label: '海域警戒巡逻', hint: '就地待命侦察', needsTarget: false },
-  { key: '3', orderType: 'BOMBARD', label: '沿岸对陆炮击', hint: 'Phase 2 结算损伤', needsTarget: false },
-  { key: '4', orderType: 'LOAD', label: '港口物资装货', hint: 'Phase 2 接入补给', needsTarget: false },
-  { key: '5', orderType: 'UNLOAD', label: '滩头抢滩卸货', hint: 'Phase 2 接入补给', needsTarget: false },
-  { key: '6', orderType: 'AIR_STRIKE', label: '舰载航空出击', hint: 'Phase 2 昼间结算', needsTarget: false },
+  { key: '2', orderType: 'PATROL', label: '海域警戒巡逻', hint: '提升邻近节点侦察', needsTarget: false },
+  { key: '3', orderType: 'BOMBARD', label: '沿岸对陆炮击', hint: '主力舰炮击跑道/驻军', needsTarget: false },
+  { key: '4', orderType: 'LOAD', label: '港口物资装货', hint: '在己方港口装载物资', needsTarget: false },
+  { key: '5', orderType: 'UNLOAD', label: '滩头抢滩卸货', hint: '注入补给（防御减半）', needsTarget: false },
+  { key: '6', orderType: 'AIR_STRIKE', label: '舰载航空出击', hint: '昼间对2跳内敌舰空袭', needsTarget: false },
 ];
 
 const LAND_COMMANDS: MenuCommandDef[] = [
@@ -81,6 +83,7 @@ export function CommandDesk() {
   const setOrderDraft = useGameStore((s) => s.setOrderDraft);
   const issueOrder = useGameStore((s) => s.issueOrder);
   const cancelOrder = useGameStore((s) => s.cancelOrder);
+  const detachDamagedFromTaskForce = useGameStore((s) => s.detachDamagedFromTaskForce);
 
   const nodesById = useMemo(() => {
     const map: Record<string, MapNode> = {};
@@ -89,7 +92,10 @@ export function CommandDesk() {
   }, [nodes]);
 
   const friendlyNaval = useMemo(
-    () => navalForces.filter((tf) => tf.faction === playerFaction),
+    () =>
+      navalForces.filter(
+        (tf) => tf.faction === playerFaction && tf.ships.some((s) => !s.sunk)
+      ),
     [navalForces, playerFaction]
   );
   const friendlyLand = useMemo(
@@ -265,7 +271,13 @@ export function CommandDesk() {
                   >
                     {selectedNaval ? '海军编队' : '陆军单位'}
                   </span>
-                  <h2 className="text-sm font-bold text-terminal-text">{activeUnit.name}</h2>
+                  <h2 className="text-sm font-bold text-terminal-text">
+                    {!isFriendlyUnit && activeUnit.intelLevel < 2
+                      ? selectedNaval
+                        ? '不明敌方海上编队'
+                        : '不明敌方陆上部队'
+                      : activeUnit.name}
+                  </h2>
                 </div>
                 <div className="text-[11px] text-terminal-muted mt-1">
                   当前驻地：
@@ -285,12 +297,24 @@ export function CommandDesk() {
                     isFriendlyUnit ? 'text-terminal-naval font-bold' : 'text-terminal-alert font-bold'
                   }
                 >
-                  {isFriendlyUnit ? '己方可控' : `敌情等级 L${activeUnit.intelLevel}`}
+                  {isFriendlyUnit
+                    ? selectedNaval?.inCombat
+                      ? '交战中'
+                      : '己方可控'
+                    : `敌情等级 L${activeUnit.intelLevel}`}
                 </div>
                 <div className="text-terminal-muted mt-0.5">
                   {selectedNaval
-                    ? `任务：${NAVAL_MISSION_LABELS[selectedNaval.mission]}`
-                    : `姿态：${LAND_POSTURE_LABELS[selectedLand!.posture]}`}
+                    ? !isFriendlyUnit && selectedNaval.intelLevel < 3
+                      ? '任务：侦察中'
+                      : `任务：${NAVAL_MISSION_LABELS[selectedNaval.mission]}${
+                          selectedNaval.mission === 'BOMBARD' && selectedNaval.bombardTicksRemaining
+                            ? ` (${((selectedNaval.bombardTicksRemaining * MINUTES_PER_TICK) / 60).toFixed(1)}h)`
+                            : ''
+                        }`
+                    : !isFriendlyUnit && selectedLand && selectedLand.intelLevel < 3
+                      ? '姿态：侦察中'
+                      : `姿态：${LAND_POSTURE_LABELS[selectedLand!.posture]}`}
                 </div>
               </div>
             </div>
@@ -365,58 +389,145 @@ export function CommandDesk() {
             {/* Naval Ship Roster */}
             {selectedNaval && (
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[10px] text-terminal-muted">
-                  <span>编制舰船（{selectedNaval.ships.length} 单位）</span>
-                  <span className="tabular-nums">
-                    编队航速：{getNavalTaskForceSpeedKnots(selectedNaval)} 节
-                  </span>
-                </div>
-                {!isFriendlyUnit && selectedNaval.intelLevel < 2 ? (
-                  <div className="p-2 border border-dashed border-terminal-alert/50 text-[11px] text-terminal-alert">
-                    模糊接触：疑似 {Math.max(2, selectedNaval.ships.length - 1)}–
-                    {selectedNaval.ships.length + 2} 艘含主力舰只（详细编成待航空侦察确认）。
+                {!isFriendlyUnit && selectedNaval.intelLevel === 0 ? (
+                  <div className="p-2 border border-dashed border-terminal-border text-[11px] text-terminal-muted">
+                    目标已脱离侦察视野（L0），待昼间航空或巡逻舰队重新定位。
+                  </div>
+                ) : !isFriendlyUnit && selectedNaval.intelLevel === 1 ? (
+                  <div className="p-2 border border-dashed border-terminal-alert/50 text-[11px] text-terminal-alert space-y-1">
+                    <div>
+                      模糊接触（L1）：疑似{' '}
+                      {Math.max(1, selectedNaval.ships.filter((s) => !s.sunk).length - 1)}–
+                      {selectedNaval.ships.filter((s) => !s.sunk).length + 2} 艘
+                      {selectedNaval.ships.some(
+                        (s) => !s.sunk && (s.shipClass === 'CV' || s.shipClass === 'BB' || s.shipClass === 'CA')
+                      )
+                        ? '含大型舰'
+                        : '水面舰艇'}
+                      。
+                    </div>
+                    <div className="text-[10px] text-terminal-muted">
+                      确切舰名、编制与损管状况待进一步航空侦察确认。
+                    </div>
                   </div>
                 ) : (
-                  <div className="space-y-1">
-                    {selectedNaval.ships.map((ship) => (
-                      <div
-                        key={ship.id}
-                        className="px-2 py-1.5 bg-terminal-bg/60 border border-terminal-border text-[10px] tabular-nums"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-terminal-text truncate">
-                            {ship.name}
+                  <>
+                    {/* Friendly Task Force Cargo & Detach Controls */}
+                    {isFriendlyUnit && (
+                      <div className="flex items-center justify-between gap-2 text-[10px] tabular-nums bg-terminal-bg/40 border border-terminal-border px-2 py-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-terminal-muted">
+                            编队航速：
+                            <strong className="text-terminal-text">
+                              {getNavalTaskForceSpeedKnots(selectedNaval)} kt
+                            </strong>
                           </span>
-                          <span className="text-terminal-muted shrink-0">
-                            {ship.currentSpeed}kt · 弹{ship.ammo} · 油{ship.fuel}
-                          </span>
-                        </div>
-                        <div className="mt-1 grid grid-cols-3 gap-2 items-center">
-                          <div className="flex items-center gap-1">
-                            <span className="text-terminal-muted">舰体</span>
-                            <div className="flex-1 h-1.5 bg-terminal-panel border border-terminal-border">
-                              <div
-                                className="h-full bg-terminal-naval"
-                                style={{ width: `${ship.hull}%` }}
-                              />
-                            </div>
-                          </div>
-                          <div className="text-center text-terminal-muted">
-                            起火{' '}
-                            <span className={ship.fire > 0 ? 'text-terminal-alert' : ''}>
-                              {ship.fire}%
+                          {getTaskForceCargoCapacity(selectedNaval) > 0 && (
+                            <span className="text-terminal-amber">
+                              载货：{Math.round(getTaskForceCargoLoaded(selectedNaval))}/
+                              {getTaskForceCargoCapacity(selectedNaval)}
                             </span>
-                          </div>
-                          <div className="text-right text-terminal-muted">
-                            进水{' '}
-                            <span className={ship.flooding > 0 ? 'text-terminal-alert' : ''}>
-                              {ship.flooding}%
-                            </span>
-                          </div>
+                          )}
                         </div>
+                        {canDetachDamagedShips(selectedNaval) && (
+                          <button
+                            id="btn-detach-damaged"
+                            type="button"
+                            onClick={() => detachDamagedFromTaskForce(selectedNaval.id)}
+                            className="px-1.5 py-0.5 border border-terminal-alert text-terminal-alert hover:bg-terminal-alert hover:text-terminal-bg transition-colors font-bold"
+                          >
+                            分离重伤舰
+                          </button>
+                        )}
                       </div>
-                    ))}
-                  </div>
+                    )}
+
+                    <div className="flex items-center justify-between text-[10px] text-terminal-muted">
+                      <span>
+                        编制舰船（存活 {selectedNaval.ships.filter((s) => !s.sunk).length} /{' '}
+                        {selectedNaval.ships.length}）
+                      </span>
+                      {!isFriendlyUnit && selectedNaval.intelLevel === 2 && (
+                        <span className="text-terminal-amber">确认编成（L2 · 内部状态待确认）</span>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      {selectedNaval.ships.map((ship) => {
+                        const heavyDmg = isShipHeavilyDamaged(ship);
+                        const exactVisible = isFriendlyUnit || selectedNaval.intelLevel >= 3;
+                        return (
+                          <div
+                            key={ship.id}
+                            className={`px-2 py-1.5 bg-terminal-bg/60 border text-[10px] tabular-nums ${
+                              ship.sunk
+                                ? 'border-terminal-border/50 opacity-45 line-through'
+                                : heavyDmg && exactVisible
+                                  ? 'border-terminal-alert/80'
+                                  : 'border-terminal-border'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-terminal-text truncate">
+                                {ship.name}
+                                {ship.sunk ? ' [已沉没]' : heavyDmg && exactVisible ? ' [重伤]' : ''}
+                              </span>
+                              {exactVisible ? (
+                                <span className="text-terminal-muted shrink-0">
+                                  <span
+                                    className={
+                                      !ship.sunk && ship.currentSpeed < ship.maxSpeed
+                                        ? 'text-terminal-amber'
+                                        : ''
+                                    }
+                                  >
+                                    {ship.currentSpeed}kt
+                                  </span>
+                                  {!ship.sunk && ship.currentSpeed < ship.maxSpeed
+                                    ? `/${ship.maxSpeed}`
+                                    : ''}{' '}
+                                  · 弹{ship.ammo} · 油{Math.round(ship.fuel)}
+                                </span>
+                              ) : (
+                                <span className="text-terminal-muted shrink-0">
+                                  {ship.shipClass} · 数值待确认
+                                </span>
+                              )}
+                            </div>
+                            {exactVisible && !ship.sunk && (
+                              <div className="mt-1 grid grid-cols-3 gap-2 items-center">
+                                <div className="flex items-center gap-1">
+                                  <span className="text-terminal-muted">舰体</span>
+                                  <div className="flex-1 h-1.5 bg-terminal-panel border border-terminal-border">
+                                    <div
+                                      className="h-full"
+                                      style={{
+                                        width: `${ship.hull}%`,
+                                        backgroundColor:
+                                          ship.hull <= 50 ? '#EF5350' : '#4DD0E1',
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                                <div className="text-center text-terminal-muted">
+                                  起火{' '}
+                                  <span className={ship.fire > 0 ? 'text-terminal-alert font-bold' : ''}>
+                                    {Math.round(ship.fire)}%
+                                  </span>
+                                </div>
+                                <div className="text-right text-terminal-muted">
+                                  进水{' '}
+                                  <span className={ship.flooding > 0 ? 'text-terminal-alert font-bold' : ''}>
+                                    {Math.round(ship.flooding)}%
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
                 )}
               </div>
             )}
@@ -424,19 +535,34 @@ export function CommandDesk() {
             {/* Land Unit Stats */}
             {selectedLand && (
               <div className="space-y-2 text-[11px] tabular-nums">
-                {!isFriendlyUnit && selectedLand.intelLevel < 2 ? (
+                {!isFriendlyUnit && selectedLand.intelLevel === 0 ? (
+                  <div className="p-2 border border-dashed border-terminal-border text-[11px] text-terminal-muted">
+                    敌军已脱离视野（L0），确切位置待重新侦察。
+                  </div>
+                ) : !isFriendlyUnit && selectedLand.intelLevel === 1 ? (
                   <div className="p-2 border border-dashed border-terminal-alert/50 text-[11px] text-terminal-alert">
-                    模糊接触：侦测到敌军陆上兵力活动，确切番号与补给状况不明。
+                    模糊接触（L1）：侦测到疑似{' '}
+                    {Math.max(500, Math.round((selectedLand.manpower * 0.75) / 500) * 500).toLocaleString()}–
+                    {(Math.round((selectedLand.manpower * 1.35) / 500) * 500).toLocaleString()}{' '}
+                    人规模地面活动，番号与补给状况不明。
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 gap-2">
                     <div className="p-2 bg-terminal-bg/60 border border-terminal-border">
                       <div className="text-[10px] text-terminal-muted">兵力编制</div>
                       <div className="text-sm font-bold text-terminal-text mt-0.5">
-                        {selectedLand.manpower.toLocaleString()} /{' '}
-                        <span className="text-terminal-muted text-[11px]">
-                          {selectedLand.maxManpower.toLocaleString()}
-                        </span>
+                        {isFriendlyUnit || selectedLand.intelLevel >= 3 ? (
+                          <>
+                            {selectedLand.manpower.toLocaleString()} /{' '}
+                            <span className="text-terminal-muted text-[11px]">
+                              {selectedLand.maxManpower.toLocaleString()}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-terminal-amber text-xs">
+                            约 {(Math.round(selectedLand.manpower / 500) * 500).toLocaleString()} 人
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="p-2 bg-terminal-bg/60 border border-terminal-border">
@@ -448,12 +574,19 @@ export function CommandDesk() {
                     <div className="p-2 bg-terminal-bg/60 border border-terminal-border space-y-1">
                       <div className="flex justify-between text-[10px]">
                         <span className="text-terminal-muted">组织度</span>
-                        <span>{selectedLand.organization}%</span>
+                        <span className={selectedLand.organization < 15 ? 'text-terminal-alert font-bold' : ''}>
+                          {isFriendlyUnit || selectedLand.intelLevel >= 3
+                            ? `${Math.round(selectedLand.organization)}%`
+                            : '待确认'}
+                        </span>
                       </div>
                       <div className="h-1.5 bg-terminal-panel border border-terminal-border">
                         <div
-                          className="h-full bg-terminal-land"
-                          style={{ width: `${selectedLand.organization}%` }}
+                          className="h-full"
+                          style={{
+                            width: `${isFriendlyUnit || selectedLand.intelLevel >= 3 ? selectedLand.organization : 50}%`,
+                            backgroundColor: selectedLand.organization < 15 ? '#EF5350' : '#66BB6A',
+                          }}
                         />
                       </div>
                     </div>
@@ -462,25 +595,51 @@ export function CommandDesk() {
                         <span className="text-terminal-muted">补给</span>
                         <span
                           className={
-                            selectedLand.supply < 20 ? 'text-terminal-alert' : 'text-terminal-amber'
+                            selectedLand.supply < 20 ? 'text-terminal-alert font-bold' : 'text-terminal-amber'
                           }
                         >
-                          {selectedLand.supply}%
+                          {isFriendlyUnit || selectedLand.intelLevel >= 3
+                            ? `${Math.round(selectedLand.supply)}%`
+                            : '待确认'}
                         </span>
                       </div>
                       <div className="h-1.5 bg-terminal-panel border border-terminal-border">
                         <div
                           className="h-full"
                           style={{
-                            width: `${selectedLand.supply}%`,
+                            width: `${isFriendlyUnit || selectedLand.intelLevel >= 3 ? selectedLand.supply : 50}%`,
                             backgroundColor: selectedLand.supply < 20 ? '#EF5350' : '#E5A93C',
                           }}
                         />
                       </div>
                     </div>
                     <div className="col-span-2 p-2 bg-terminal-bg/60 border border-terminal-border flex items-center justify-between text-[10px]">
-                      <span className="text-terminal-muted">部队疲劳度</span>
-                      <span className="text-terminal-text">{selectedLand.fatigue}%</span>
+                      <span className="text-terminal-muted">
+                        疲劳度：
+                        <span className="text-terminal-text">
+                          {isFriendlyUnit || selectedLand.intelLevel >= 3
+                            ? `${Math.round(selectedLand.fatigue)}%`
+                            : '待确认'}
+                        </span>
+                      </span>
+                      {isFriendlyUnit && (
+                        <span
+                          className={
+                            selectedLand.supplied === false
+                              ? 'text-terminal-alert font-bold'
+                              : 'text-terminal-land'
+                          }
+                        >
+                          {selectedLand.supplied === false
+                            ? '⚠ 陆路断补'
+                            : `补给连通（源：${
+                                selectedLand.supplySourceNodeId
+                                  ? nodesById[selectedLand.supplySourceNodeId]?.name ??
+                                    selectedLand.supplySourceNodeId
+                                  : '本地'
+                              }）`}
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -516,7 +675,7 @@ export function CommandDesk() {
               </div>
               <div>
                 <span className="text-terminal-muted">物资库存：</span>
-                <span className="text-terminal-amber">{activeNode.supplyPool}</span>
+                <span className="text-terminal-amber">{Math.round(activeNode.supplyPool)}</span>
               </div>
             </div>
             <div className="text-[10px] text-terminal-muted">
@@ -524,13 +683,27 @@ export function CommandDesk() {
               {weatherMod.landMoveMultiplier} · 发报延迟 ×{weatherMod.radioDelayMultiplier}
             </div>
             {activeNode.facilities?.airbase && (
-              <div className="p-1.5 bg-terminal-bg/60 border border-terminal-amber/40 text-[10px] flex items-center justify-between tabular-nums">
-                <span className="text-terminal-amber">
+              <div
+                className={`p-1.5 bg-terminal-bg/60 border text-[10px] flex items-center justify-between gap-2 tabular-nums ${
+                  activeNode.facilities.airbase.integrity >= 40 &&
+                  activeNode.facilities.airbase.aviationFuel > 0
+                    ? 'border-terminal-amber/40'
+                    : 'border-terminal-alert/70'
+                }`}
+              >
+                <span
+                  className={
+                    activeNode.facilities.airbase.integrity >= 40
+                      ? 'text-terminal-amber'
+                      : 'text-terminal-alert font-bold'
+                  }
+                >
                   [机场] {activeNode.facilities.airbase.name}
+                  {activeNode.facilities.airbase.integrity < 40 ? '（瘫痪·抢修中）' : ''}
                 </span>
-                <span>
+                <span className="shrink-0">
                   跑道 {activeNode.facilities.airbase.integrity}% · 航油{' '}
-                  {activeNode.facilities.airbase.aviationFuel}% · 半径{' '}
+                  {Math.round(activeNode.facilities.airbase.aviationFuel)}% · 半径{' '}
                   {activeNode.facilities.airbase.airRange}跳
                 </span>
               </div>

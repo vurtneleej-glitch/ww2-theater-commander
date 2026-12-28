@@ -186,13 +186,16 @@ export function TheaterMap() {
 
     for (const tf of navalForces) {
       if (!tf.targetNodeId) continue;
+      if (!tf.ships.some((s) => !s.sunk)) continue;
+      if (tf.faction !== playerFaction && tf.intelLevel === 0) continue;
       const from = nodesById[tf.nodeId];
       const to = nodesById[tf.targetNodeId];
       if (!from || !to) continue;
       const t = Math.max(0, Math.min(1, tf.travelProgress / 100));
+      const isFuzzy = tf.faction !== playerFaction && tf.intelLevel === 1;
       markers.push({
         id: tf.id,
-        label: tf.name.split(' ')[0],
+        label: isFuzzy ? '不明舰队' : tf.name.split(' ')[0],
         unitType: 'NAVY',
         faction: tf.faction,
         x1: from.x,
@@ -207,13 +210,15 @@ export function TheaterMap() {
 
     for (const u of landUnits) {
       if (!u.targetNodeId) continue;
+      if (u.faction !== playerFaction && u.intelLevel === 0) continue;
       const from = nodesById[u.nodeId];
       const to = nodesById[u.targetNodeId];
       if (!from || !to) continue;
       const t = Math.max(0, Math.min(1, u.travelProgress / 100));
+      const isFuzzy = u.faction !== playerFaction && u.intelLevel === 1;
       markers.push({
         id: u.id,
-        label: u.name.slice(0, 4),
+        label: isFuzzy ? '不明兵力' : u.name.slice(0, 4),
         unitType: 'ARMY',
         faction: u.faction,
         x1: from.x,
@@ -227,7 +232,7 @@ export function TheaterMap() {
     }
 
     return markers;
-  }, [navalForces, landUnits, nodesById]);
+  }, [navalForces, landUnits, nodesById, playerFaction]);
 
   const handleNodeClick = (node: MapNode) => {
     if (orderDraft && orderDraft.needsTarget && draftEligibleTargetIds.has(node.id)) {
@@ -451,12 +456,24 @@ export function TheaterMap() {
           const isSelected = selectedNodeId === node.id;
           const isDraftTarget = draftEligibleTargetIds.has(node.id);
           const ctrlColor = getControllerColor(node.controller);
-          const nodeNaval = navalForces.filter((tf) => tf.nodeId === node.id);
-          const nodeLand = landUnits.filter((u) => u.nodeId === node.id);
-
-          const hasPendingFromHere = [...nodeNaval, ...nodeLand].some((u) =>
-            pendingOrders.some((o) => o.unitId === u.id)
+          const nodeNaval = navalForces.filter(
+            (tf) =>
+              tf.nodeId === node.id &&
+              tf.ships.some((s) => !s.sunk) &&
+              (tf.faction === playerFaction || tf.intelLevel > 0)
           );
+          const nodeLand = landUnits.filter(
+            (u) =>
+              u.nodeId === node.id &&
+              (u.faction === playerFaction || u.intelLevel > 0)
+          );
+
+          const hasPendingFromHere = [...nodeNaval, ...nodeLand].some(
+            (u) =>
+              u.faction === playerFaction && pendingOrders.some((o) => o.unitId === u.id)
+          );
+          const airbase = node.facilities?.airbase;
+          const airbaseOperable = airbase ? airbase.integrity >= 40 && airbase.aviationFuel > 0 : false;
 
           return (
             <div
@@ -503,8 +520,13 @@ export function TheaterMap() {
               <div className="flex items-center justify-between gap-1 mt-0.5 text-[9px] text-terminal-muted">
                 <span>{TERRAIN_TABLE[node.terrain].label}</span>
                 <span className="flex items-center gap-0.5">
-                  {node.facilities?.airbase && (
-                    <span className="text-terminal-amber">[空]</span>
+                  {airbase && (
+                    <span
+                      className={airbaseOperable ? 'text-terminal-amber' : 'text-terminal-alert'}
+                      title={`跑道完好度 ${airbase.integrity}% / 航油 ${airbase.aviationFuel}%`}
+                    >
+                      [空{airbase.integrity < 40 ? '!' : ''}]
+                    </span>
                   )}
                   {node.facilities?.portCapacity && (
                     <span className="text-terminal-naval">[港]</span>
@@ -522,9 +544,22 @@ export function TheaterMap() {
               {(nodeNaval.length > 0 || nodeLand.length > 0) && (
                 <div className="mt-1 pt-0.5 border-t border-terminal-border/70 flex flex-wrap gap-1">
                   {nodeNaval.map((tf) => {
-                    const isOrderPending = pendingOrders.some((o) => o.unitId === tf.id);
+                    const isOrderPending =
+                      tf.faction === playerFaction && pendingOrders.some((o) => o.unitId === tf.id);
                     const isEnemy = tf.faction !== playerFaction;
                     const unitSelected = selectedUnitId === tf.id && selectedUnitType === 'NAVY';
+                    const hasHeavyDmg =
+                      !isEnemy &&
+                      tf.ships.some(
+                        (s) => !s.sunk && (s.hull <= 50 || s.flooding >= 35 || s.fire >= 40)
+                      );
+                    const intelSuffix = isEnemy
+                      ? tf.intelLevel === 1
+                        ? '?'
+                        : tf.intelLevel === 2
+                          ? '~'
+                          : ''
+                      : '';
                     return (
                       <button
                         key={tf.id}
@@ -538,18 +573,30 @@ export function TheaterMap() {
                             ? 'border-terminal-amber bg-terminal-amber text-terminal-bg font-bold'
                             : isEnemy
                               ? 'border-terminal-alert/70 text-terminal-alert bg-terminal-alert/10'
-                              : 'border-terminal-naval/70 text-terminal-naval bg-terminal-naval/10 hover:border-terminal-amber'
+                              : hasHeavyDmg
+                                ? 'border-terminal-alert text-terminal-alert bg-terminal-alert/15'
+                                : 'border-terminal-naval/70 text-terminal-naval bg-terminal-naval/10 hover:border-terminal-amber'
                         }`}
                       >
-                        舰{tf.faction === playerFaction ? '' : '?'}
+                        舰{intelSuffix}
+                        {hasHeavyDmg ? '损' : ''}
                         {isOrderPending ? '·' : ''}
                       </button>
                     );
                   })}
                   {nodeLand.map((u) => {
-                    const isOrderPending = pendingOrders.some((o) => o.unitId === u.id);
+                    const isOrderPending =
+                      u.faction === playerFaction && pendingOrders.some((o) => o.unitId === u.id);
                     const isEnemy = u.faction !== playerFaction;
                     const unitSelected = selectedUnitId === u.id && selectedUnitType === 'ARMY';
+                    const isCutOff = !isEnemy && (u.supplied === false || u.supply < 20);
+                    const intelSuffix = isEnemy
+                      ? u.intelLevel === 1
+                        ? '?'
+                        : u.intelLevel === 2
+                          ? '~'
+                          : ''
+                      : '';
                     return (
                       <button
                         key={u.id}
@@ -563,10 +610,13 @@ export function TheaterMap() {
                             ? 'border-terminal-amber bg-terminal-amber text-terminal-bg font-bold'
                             : isEnemy
                               ? 'border-terminal-alert/70 text-terminal-alert bg-terminal-alert/10'
-                              : 'border-terminal-land/70 text-terminal-land bg-terminal-land/10 hover:border-terminal-amber'
+                              : isCutOff
+                                ? 'border-terminal-alert text-terminal-alert bg-terminal-alert/15'
+                                : 'border-terminal-land/70 text-terminal-land bg-terminal-land/10 hover:border-terminal-amber'
                         }`}
                       >
-                        陆{u.faction === playerFaction ? '' : '?'}
+                        陆{intelSuffix}
+                        {isCutOff ? '断' : ''}
                         {isOrderPending ? '·' : ''}
                       </button>
                     );
