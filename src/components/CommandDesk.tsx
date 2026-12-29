@@ -1,7 +1,13 @@
 import { useEffect, useMemo } from 'react';
 import { NODE_TYPE_LABELS, TERRAIN_TABLE, TRAIT_LABELS, WEATHER_TABLE } from '../data/terrainTable';
 import { formatMilitaryTime, MINUTES_PER_TICK } from '../engine/clock';
-import { canDetachDamagedShips, isShipHeavilyDamaged } from '../engine/navalSim';
+import {
+  canDetachDamagedShips,
+  CARRIER_STRIKE_RANGE,
+  getEligibleAirStrikeNodeIds,
+  getEligibleBombardTargets,
+  isShipHeavilyDamaged,
+} from '../engine/navalSim';
 import {
   getNavalTaskForceSpeedKnots,
   getOrderProgress,
@@ -21,12 +27,12 @@ interface MenuCommandDef {
 }
 
 const NAVAL_COMMANDS: MenuCommandDef[] = [
-  { key: '1', orderType: 'MOVE', label: '全速转场机动', hint: '选择相邻海域节点', needsTarget: true },
-  { key: '2', orderType: 'PATROL', label: '海域警戒巡逻', hint: '提升邻近节点侦察', needsTarget: false },
-  { key: '3', orderType: 'BOMBARD', label: '沿岸对陆炮击', hint: '主力舰炮击跑道/驻军', needsTarget: false },
+  { key: '1', orderType: 'MOVE', label: '全速转场机动', hint: '点任意海格自动寻路/同格交火', needsTarget: true },
+  { key: '2', orderType: 'PATROL', label: '海域警戒巡逻', hint: '提升邻近六角格侦察', needsTarget: false },
+  { key: '3', orderType: 'BOMBARD', label: '沿岸对陆炮击', hint: '选择射程内陆地/机场', needsTarget: true },
   { key: '4', orderType: 'LOAD', label: '港口物资装货', hint: '在己方港口装载物资', needsTarget: false },
   { key: '5', orderType: 'UNLOAD', label: '滩头抢滩卸货', hint: '注入补给（防御减半）', needsTarget: false },
-  { key: '6', orderType: 'AIR_STRIKE', label: '舰载航空出击', hint: '昼间对2跳内敌舰空袭', needsTarget: false },
+  { key: '6', orderType: 'AIR_STRIKE', label: '舰载航空出击', hint: `选择${CARRIER_STRIKE_RANGE}格内目标格空袭`, needsTarget: true },
 ];
 
 const LAND_COMMANDS: MenuCommandDef[] = [
@@ -130,13 +136,44 @@ export function CommandDesk() {
     if (!activeUnit || !orderDraft?.needsTarget) return [];
     const origin = nodesById[activeUnit.nodeId];
     if (!origin) return [];
+
+    if (orderDraft.orderType === 'AIR_STRIKE' && orderDraft.unitType === 'NAVY') {
+      const inRange = getEligibleAirStrikeNodeIds(origin.id, nodesById, CARRIER_STRIKE_RANGE);
+      const priorityNodes: MapNode[] = [];
+      for (const nId of inRange) {
+        const node = nodesById[nId];
+        if (!node) continue;
+        const hasSpottedEnemyFleet = navalForces.some(
+          (tf) =>
+            tf.nodeId === nId &&
+            tf.faction !== playerFaction &&
+            tf.intelLevel > 0 &&
+            tf.ships.some((s) => !s.sunk)
+        );
+        const hasEnemyAirbase =
+          Boolean(node.facilities?.airbase) && node.controller !== playerFaction;
+        if (hasSpottedEnemyFleet || hasEnemyAirbase) {
+          priorityNodes.push(node);
+        }
+      }
+      if (priorityNodes.length > 0) return priorityNodes;
+      return Array.from(inRange)
+        .map((id) => nodesById[id])
+        .filter((n): n is MapNode => Boolean(n?.isMajorNode))
+        .slice(0, 6);
+    }
+
+    if (orderDraft.orderType === 'BOMBARD' && orderDraft.unitType === 'NAVY') {
+      return getEligibleBombardTargets(origin.id, activeUnit.faction, nodesById);
+    }
+
     return origin.neighbors
       .map((id) => nodesById[id])
       .filter((n): n is MapNode => {
         if (!n) return false;
         return orderDraft.unitType === 'NAVY' ? isNavalPassable(n) : isLandPassable(n);
       });
-  }, [activeUnit, orderDraft, nodesById]);
+  }, [activeUnit, orderDraft, nodesById, navalForces, playerFaction]);
 
   const handleCommandTrigger = (cmd: MenuCommandDef) => {
     if (!activeUnit || !isFriendlyUnit || !selectedUnitType) return;
@@ -287,6 +324,21 @@ export function CommandDesk() {
                   {activeUnit.targetNodeId && (
                     <span className="text-terminal-amber ml-2 tabular-nums">
                       → {nodesById[activeUnit.targetNodeId]?.name} ({Math.round(activeUnit.travelProgress)}%)
+                      {(activeUnit.movePath?.length ?? 0) > 0 && (
+                        <span className="text-terminal-muted ml-1">
+                          · 后续 {activeUnit.movePath!.length} 格
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  {isFriendlyUnit && selectedNaval?.mission === 'AIR_STRIKE' && selectedNaval.strikeTargetNodeId && (
+                    <span className="text-terminal-alert ml-2">
+                      ⌖ 空袭目标：{nodesById[selectedNaval.strikeTargetNodeId]?.name ?? selectedNaval.strikeTargetNodeId}
+                    </span>
+                  )}
+                  {isFriendlyUnit && selectedNaval?.mission === 'BOMBARD' && selectedNaval.bombardTargetNodeId && (
+                    <span className="text-terminal-alert ml-2">
+                      ⌖ 炮击目标：{nodesById[selectedNaval.bombardTargetNodeId]?.name ?? selectedNaval.bombardTargetNodeId}
                     </span>
                   )}
                 </div>
@@ -741,35 +793,55 @@ export function CommandDesk() {
             当前未选中己方部队，无法下达作战指令
           </div>
         ) : orderDraft?.needsTarget ? (
-          <div className="grid grid-cols-2 gap-1.5">
-            {eligibleNeighbors.length === 0 ? (
-              <div className="col-span-2 text-xs text-terminal-muted py-2">
-                当前位置无符合军种通行条件的相邻节点。
-              </div>
-            ) : (
-              eligibleNeighbors.map((neighbor) => (
-                <button
-                  key={neighbor.id}
-                  id={`order-target-${neighbor.id}`}
-                  type="button"
-                  onClick={() =>
-                    issueOrder({
-                      unitId: activeUnit.id,
-                      unitType: orderDraft.unitType,
-                      orderType: orderDraft.orderType,
-                      targetNodeId: neighbor.id,
-                      summaryLabel: orderDraft.label,
-                    })
-                  }
-                  className="px-2.5 py-2 border border-terminal-amber bg-terminal-amber/10 hover:bg-terminal-amber hover:text-terminal-bg text-left text-xs transition-colors flex items-center justify-between gap-1"
-                >
-                  <span className="font-bold truncate">→ {neighbor.name}</span>
-                  <span className="text-[10px] opacity-80 shrink-0">
-                    {TERRAIN_TABLE[neighbor.terrain].label}
-                  </span>
-                </button>
-              ))
-            )}
+          <div className="space-y-1.5">
+            <div className="text-[10px] text-terminal-muted">
+              {orderDraft.orderType === 'AIR_STRIKE'
+                ? `可在左侧沙盘直接点击红色虚线范围内的任意六角格（${CARRIER_STRIKE_RANGE}格内），或从下方快速选择：`
+                : orderDraft.orderType === 'BOMBARD'
+                  ? '可在左侧沙盘点击红色高亮陆地/机场目标格，或从下方快速选择：'
+                  : '可在左侧沙盘点击任意黄色高亮可达六角格（自动规划最短航线），或快捷选择相邻格：'}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 max-h-32 overflow-y-auto">
+              {eligibleNeighbors.length === 0 ? (
+                <div className="col-span-2 text-xs text-terminal-muted py-2">
+                  {orderDraft.orderType === 'AIR_STRIKE'
+                    ? '航程内暂无已发现敌舰/机场，可直接点击左侧地图上高亮的任意六角格盲炸。'
+                    : orderDraft.orderType === 'BOMBARD'
+                      ? '当前海域周边射程内无敌方陆地或机场目标。'
+                      : '当前位置无符合军种通行条件的相邻六角格。'}
+                </div>
+              ) : (
+                eligibleNeighbors.map((neighbor) => (
+                  <button
+                    key={neighbor.id}
+                    id={`order-target-${neighbor.id}`}
+                    type="button"
+                    onClick={() =>
+                      issueOrder({
+                        unitId: activeUnit.id,
+                        unitType: orderDraft.unitType,
+                        orderType: orderDraft.orderType,
+                        targetNodeId: neighbor.id,
+                        summaryLabel: orderDraft.label,
+                      })
+                    }
+                    className={`px-2.5 py-2 border text-left text-xs transition-colors flex items-center justify-between gap-1 ${
+                      orderDraft.orderType === 'AIR_STRIKE' || orderDraft.orderType === 'BOMBARD'
+                        ? 'border-terminal-alert bg-terminal-alert/10 hover:bg-terminal-alert hover:text-terminal-bg'
+                        : 'border-terminal-amber bg-terminal-amber/10 hover:bg-terminal-amber hover:text-terminal-bg'
+                    }`}
+                  >
+                    <span className="font-bold truncate">
+                      {orderDraft.orderType === 'AIR_STRIKE' ? '⌖ ' : '→ '}
+                      {neighbor.name}
+                    </span>
+                    <span className="text-[10px] opacity-80 shrink-0">
+                      {TERRAIN_TABLE[neighbor.terrain].label}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-1.5">

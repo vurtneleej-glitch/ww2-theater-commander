@@ -55,6 +55,10 @@ export interface MapNode {
   terrain: TerrainType;
   x: number; // 0-100 relative coordinate
   y: number; // 0-100 relative coordinate
+  q?: number;
+  r?: number;
+  shortLabel?: string;
+  isMajorNode?: boolean;
   neighbors: string[];
   controller: NodeController;
   supplyPool: number;
@@ -98,6 +102,7 @@ export interface NavalTaskForce {
   faction: Faction;
   nodeId: string;
   targetNodeId?: string;
+  movePath?: string[];
   travelProgress: number; // 0-100 along edge
   mission: NavalMission;
   generalId: string;
@@ -118,6 +123,7 @@ export interface LandUnit {
   faction: Faction;
   nodeId: string;
   targetNodeId?: string;
+  movePath?: string[];
   travelProgress: number; // 0-100 along edge
   posture: LandPosture;
   manpower: number;

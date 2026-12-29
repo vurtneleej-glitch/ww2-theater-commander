@@ -513,7 +513,7 @@ export const useGameStore = create<GameState>()(
             } else {
               const idx = nextLand.findIndex((u) => u.id === order.unitId);
               if (idx !== -1) {
-                const updatedUnit = applyOrderToLandUnit(nextLand[idx], order);
+                const updatedUnit = applyOrderToLandUnit(nextLand[idx], order, nodesById);
                 nextLand[idx] = updatedUnit;
                 const destName = order.targetNodeId
                   ? nodesById[order.targetNodeId]?.name ?? order.targetNodeId

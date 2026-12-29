@@ -11,6 +11,7 @@ import type {
   SimLogEntry,
   WeatherType,
 } from '../types/engine';
+import { getNodesInHexRange } from './hexGrid';
 import { isLandPassable, isNavalPassable } from './orderQueue';
 
 /**
@@ -20,6 +21,8 @@ import { isLandPassable, isNavalPassable } from './orderQueue';
  */
 
 let detachSequence = 1;
+
+export const CARRIER_STRIKE_RANGE = 2;
 
 export function isKeyFacilityNode(node: MapNode): boolean {
   return Boolean(
@@ -35,23 +38,23 @@ export function getNodesWithinHops(
   maxHops: number,
   nodesById: Record<string, MapNode>
 ): Map<string, number> {
-  const distances = new Map<string, number>();
-  distances.set(startNodeId, 0);
-  const queue: { id: string; dist: number }[] = [{ id: startNodeId, dist: 0 }];
+  return getNodesInHexRange(startNodeId, maxHops, nodesById);
+}
 
-  let head = 0;
-  while (head < queue.length) {
-    const curr = queue[head++];
-    if (curr.dist >= maxHops) continue;
-    const node = nodesById[curr.id];
-    if (!node) continue;
-    for (const nId of node.neighbors) {
-      if (distances.has(nId) || !nodesById[nId]) continue;
-      distances.set(nId, curr.dist + 1);
-      queue.push({ id: nId, dist: curr.dist + 1 });
-    }
+/**
+ * Returns all hex/node IDs within carrier air-strike range (default 2 hexes).
+ */
+export function getEligibleAirStrikeNodeIds(
+  tfNodeId: string,
+  nodesById: Record<string, MapNode>,
+  range = CARRIER_STRIKE_RANGE
+): Set<string> {
+  const distances = getNodesInHexRange(tfNodeId, range, nodesById);
+  const result = new Set<string>();
+  for (const [nodeId, dist] of distances.entries()) {
+    if (dist > 0) result.add(nodeId);
   }
-  return distances;
+  return result;
 }
 
 /**
@@ -231,7 +234,7 @@ export function stepNavalDamageControlTick(params: {
     const general = params.generalsById[tf.generalId];
     const baseDc = 2 + (general?.defense ?? 60) * 0.04;
     const disengagedOrRetreating = tf.mission === 'RETREAT' || !tf.inCombat;
-    const dcRate = disengagedOrRetreating ? baseDc * 2 : baseDc;
+    const dcRate = disengagedOrRetreating ? baseDc * 2 : baseDc * 0.55;
 
     let anyChanged = false;
     const nextShips = tf.ships.map((ship) => {
@@ -305,6 +308,47 @@ export function stepNavalDamageControlTick(params: {
   return { navalForces: nextForces, logs };
 }
 
+const SHIP_ARMOR_MULT: Record<ShipUnit['shipClass'], number> = {
+  BB: 0.78,
+  CA: 0.92,
+  DD: 1.1,
+  CV: 1.15,
+  AP: 1.25,
+};
+
+function pickWeightedTargetIndex(
+  ships: ShipUnit[],
+  candidates: number[],
+  mode: 'SURFACE' | 'AIR'
+): number {
+  const hasScreen = candidates.some(
+    (idx) => ships[idx].shipClass === 'DD' || ships[idx].shipClass === 'CA' || ships[idx].shipClass === 'BB'
+  );
+  const weights = candidates.map((idx) => {
+    const cls = ships[idx].shipClass;
+    if (mode === 'AIR') {
+      // Aircraft prioritize high-value CV / BB / AP
+      if (cls === 'CV') return 3.0;
+      if (cls === 'BB') return 2.2;
+      if (cls === 'AP') return 1.8;
+      return 1.2;
+    }
+    // Surface gunfire: escorts (BB/CA/DD) screen fragile CV/AP while alive
+    if (!hasScreen) return 1.0;
+    if (cls === 'BB') return 3.0;
+    if (cls === 'CA') return 2.6;
+    if (cls === 'DD') return 2.2;
+    return 0.6;
+  });
+  const total = weights.reduce((s, w) => s + w, 0);
+  let cursor = Math.random() * total;
+  for (let i = 0; i < candidates.length; i++) {
+    cursor -= weights[i];
+    if (cursor <= 0) return candidates[i];
+  }
+  return candidates[candidates.length - 1];
+}
+
 function applyDistributedDamage(
   target: NavalTaskForce,
   totalDamage: number,
@@ -313,6 +357,7 @@ function applyDistributedDamage(
     floodChance: number;
     fireScale: number;
     floodScale: number;
+    mode?: 'SURFACE' | 'AIR';
   }
 ): {
   updated: NavalTaskForce;
@@ -337,12 +382,13 @@ function applyDistributedDamage(
   for (let i = 0; i < hitCount; i++) {
     const pickPool = aliveIndices.filter((idx) => !nextShips[idx].sunk);
     if (pickPool.length === 0) break;
-    const targetIdx = pickPool[Math.floor(Math.random() * pickPool.length)];
+    const targetIdx = pickWeightedTargetIndex(nextShips, pickPool, options.mode ?? 'SURFACE');
     const ship = nextShips[targetIdx];
     const share = i === hitCount - 1 ? remaining : remaining * (0.45 + Math.random() * 0.25);
     remaining = Math.max(0, remaining - share);
 
-    const hullDmg = Math.max(2, Math.round(share));
+    const armorMult = SHIP_ARMOR_MULT[ship.shipClass];
+    const hullDmg = Math.max(2, Math.round(share * armorMult));
     ship.hull = Math.max(0, Math.round((ship.hull - hullDmg) * 10) / 10);
 
     let extraFire = 0;
@@ -524,6 +570,7 @@ export function stepNavalCombatWave(params: {
           floodChance: 0.48,
           fireScale: 0.85,
           floodScale: 0.7,
+          mode: 'AIR',
         });
         // Reveal attacked enemy
         if (targetTf.faction !== params.playerFaction) {
@@ -560,31 +607,87 @@ export function stepNavalCombatWave(params: {
       const cvPower = getTaskForceAirPower(attacker);
       if (cvPower <= 0) continue;
 
-      const hops = getNodesWithinHops(attacker.nodeId, 2, nodesById);
+      const hops = getNodesWithinHops(attacker.nodeId, CARRIER_STRIKE_RANGE, nodesById);
       const preferredNode = attacker.strikeTargetNodeId;
+      const hasExplicitTarget = attacker.mission === 'AIR_STRIKE' && Boolean(preferredNode);
+
+      if (hasExplicitTarget && preferredNode && !hops.has(preferredNode)) {
+        const destName = nodesById[preferredNode]?.name ?? preferredNode;
+        logs.push({
+          category: 'NAVAL',
+          tag: '【超距取消】',
+          text: `${attacker.name} 指定的空袭目标格【${destName}】超出舰载机航程（${CARRIER_STRIKE_RANGE} 格），出击中止。`,
+          priority: 'AMBER',
+        });
+        nextNaval[i] = { ...attacker, mission: 'IDLE', strikeTargetNodeId: undefined };
+        continue;
+      }
 
       const candidates = nextNaval
         .map((tf, idx) => ({ tf, idx, dist: hops.get(tf.nodeId) }))
         .filter(
-          (item): item is { tf: NavalTaskForce; idx: number; dist: number } =>
-            item.idx !== i &&
-            item.dist !== undefined &&
-            item.tf.faction !== attacker.faction &&
-            getTaskForceAliveShips(item.tf).length > 0 &&
-            (attacker.mission === 'AIR_STRIKE' || item.dist <= 2)
+          (item): item is { tf: NavalTaskForce; idx: number; dist: number } => {
+            if (item.idx === i || item.dist === undefined) return false;
+            if (item.tf.faction === attacker.faction) return false;
+            if (getTaskForceAliveShips(item.tf).length === 0) return false;
+            if (hasExplicitTarget) {
+              return item.tf.nodeId === preferredNode;
+            }
+            return item.dist <= CARRIER_STRIKE_RANGE;
+          }
         )
-        .sort((a, b) => {
-          const aPref = preferredNode && a.tf.nodeId === preferredNode ? -10 : 0;
-          const bPref = preferredNode && b.tf.nodeId === preferredNode ? -10 : 0;
-          return aPref - bPref || a.dist - b.dist;
-        });
+        .sort((a, b) => a.dist - b.dist);
 
-      if (candidates.length === 0) continue;
-      // Only auto-strike if mission is AIR_STRIKE, or target is spotted / nearby
+      if (candidates.length === 0) {
+        if (hasExplicitTarget && preferredNode) {
+          const destName = nodesById[preferredNode]?.name ?? preferredNode;
+          // Also check if attacking an enemy land airbase in the designated target hex
+          const tgtLandNode = nodesById[preferredNode];
+          if (tgtLandNode?.facilities?.airbase && tgtLandNode.controller !== attacker.faction) {
+            const general = params.generalsById[attacker.generalId];
+            const traitMult = general?.trait === 'CARRIER_ACE' ? 1.2 : 1.0;
+            const integLoss = Math.max(
+              4,
+              Math.round(cvPower * 0.14 * traitMult * weatherMod.airSortieMultiplier)
+            );
+            tgtLandNode.facilities.airbase.integrity = Math.max(
+              0,
+              tgtLandNode.facilities.airbase.integrity - integLoss
+            );
+            nextNaval[i] = {
+              ...attacker,
+              inCombat: true,
+              ships: attacker.ships.map((s) =>
+                !s.sunk && s.shipClass === 'CV' && s.airPower
+                  ? { ...s, ammo: Math.max(0, s.ammo - 6) }
+                  : s
+              ),
+            };
+            const text = `${attacker.name} 舰载机空袭【${tgtLandNode.name}】航空基地：跑道 -${integLoss}%（余 ${tgtLandNode.facilities.airbase.integrity}%）。`;
+            logs.push({
+              category: 'NAVAL',
+              tag: '【舰载空袭】',
+              text,
+              priority: tgtLandNode.controller === params.playerFaction ? 'URGENT' : 'AMBER',
+            });
+            recordKeyNodeAttack(tgtLandNode, text);
+            continue;
+          }
+          logs.push({
+            category: 'NAVAL',
+            tag: '【目标扑空】',
+            text: `${attacker.name} 舰载机飞抵目标格【${destName}】，未发现敌方舰艇或机场目标，返航待命。`,
+            priority: 'NORMAL',
+          });
+          nextNaval[i] = { ...attacker, mission: 'IDLE', strikeTargetNodeId: undefined };
+        }
+        continue;
+      }
+
       const targetEntry = candidates[0];
       const targetTf = nextNaval[targetEntry.idx];
       if (
-        attacker.mission !== 'AIR_STRIKE' &&
+        !hasExplicitTarget &&
         attacker.faction === params.playerFaction &&
         targetTf.intelLevel === 0
       ) {
@@ -618,6 +721,7 @@ export function stepNavalCombatWave(params: {
           floodChance: 0.55,
           fireScale: 0.9,
           floodScale: 0.75,
+          mode: 'AIR',
         });
         if (targetTf.faction !== params.playerFaction) {
           res.updated.intelLevel = Math.max(res.updated.intelLevel, 2) as 0 | 1 | 2 | 3;
@@ -625,7 +729,7 @@ export function stepNavalCombatWave(params: {
         }
         nextNaval[targetEntry.idx] = res.updated;
 
-        const text = `${attacker.name} 舰载机群空袭 ${targetNode?.name ?? targetTf.nodeId} 敌舰队（命中值 ${Math.round(rawHit)}）：${res.damagedSummary}。`;
+        const text = `${attacker.name} 舰载机群空袭【${targetNode?.name ?? targetTf.nodeId}】敌舰队（命中值 ${Math.round(rawHit)}）：${res.damagedSummary}。`;
         logs.push({
           category: 'NAVAL',
           tag: '【舰载空袭】',
@@ -639,7 +743,7 @@ export function stepNavalCombatWave(params: {
         logs.push({
           category: 'NAVAL',
           tag: '【空袭交战】',
-          text: `${attacker.name} 舰载机出击 ${targetNode?.name ?? targetTf.nodeId}，被敌防空火力压缩，未取得决定性命中。`,
+          text: `${attacker.name} 舰载机出击【${targetNode?.name ?? targetTf.nodeId}】，被敌防空火力压缩，未取得决定性命中。`,
           priority: 'NORMAL',
         });
       }
@@ -704,7 +808,8 @@ export function stepNavalCombatWave(params: {
           const randFactor = 1 + (Math.random() * 0.3 - 0.15);
           const shipDmg =
             ship.firepower * ammoMult * nightTraitMult * atkUnloadPenalty * randFactor;
-          totalDmg += shipDmg * 0.12;
+          // Phase 2.1 tuning: raise gun/torpedo coefficient from 0.12 -> 0.22 so BB/CA salvos feel decisive
+          totalDmg += shipDmg * 0.22;
           if (!params.isDay && (ship.shipClass === 'DD' || ship.shipClass === 'CA')) {
             hasTorpedoThreat = true;
           }
@@ -714,7 +819,7 @@ export function stepNavalCombatWave(params: {
           };
         });
 
-        totalDmg = Math.max(4, Math.round(totalDmg * defUnloadMult));
+        totalDmg = Math.max(6, Math.round(totalDmg * defUnloadMult));
         nextNaval[aIdx] = { ...atk, ships: updatedAtkShips, inCombat: true };
 
         const res = applyDistributedDamage(def, totalDmg, {
@@ -722,6 +827,7 @@ export function stepNavalCombatWave(params: {
           floodChance: hasTorpedoThreat ? 0.72 : 0.35,
           fireScale: 0.7,
           floodScale: hasTorpedoThreat ? 1.05 : 0.55,
+          mode: 'SURFACE',
         });
         nextNaval[targetIdx] = res.updated;
 

@@ -9,6 +9,7 @@ import type {
   PendingOrder,
   WeatherType,
 } from '../types/engine';
+import { findShortestPath } from './hexGrid';
 
 let orderSequence = 1;
 
@@ -120,20 +121,27 @@ export function advanceNavalMovementTick(
 
   const speedKnots = getNavalTaskForceSpeedKnots(tf);
   const terrainMod = TERRAIN_TABLE[target.terrain].moveSpeedMultiplier;
-  // Base movement ~2-4 hours across a sea zone for readable Phase 1 verification
-  const progressDelta = (speedKnots / 2.6) * terrainMod;
+  // Slightly faster per hex step so multi-hex maneuvering feels crisp & responsive
+  const progressDelta = (speedKnots / 1.9) * terrainMod;
   const nextProgress = tf.travelProgress + progressDelta;
 
   if (nextProgress >= 100) {
+    const remainingPath = tf.movePath ?? [];
+    const nextHop = remainingPath.length > 0 ? remainingPath[0] : undefined;
+    const restPath = remainingPath.length > 1 ? remainingPath.slice(1) : undefined;
     return {
       updated: {
         ...tf,
         nodeId: target.id,
-        targetNodeId: undefined,
+        targetNodeId: nextHop,
+        movePath: nextHop ? restPath : undefined,
         travelProgress: 0,
-        mission: tf.mission === 'MOVE' || tf.mission === 'RETREAT' ? 'IDLE' : tf.mission,
+        mission:
+          !nextHop && (tf.mission === 'MOVE' || tf.mission === 'RETREAT')
+            ? 'IDLE'
+            : tf.mission,
       },
-      arrivedNode: target,
+      arrivedNode: nextHop ? undefined : target,
     };
   }
 
@@ -153,25 +161,28 @@ export function advanceLandMovementTick(
   if (!unit.targetNodeId) return { updated: unit };
   const target = nodesById[unit.targetNodeId];
   if (!target) {
-    return { updated: { ...unit, targetNodeId: undefined, travelProgress: 0 } };
+    return { updated: { ...unit, targetNodeId: undefined, movePath: undefined, travelProgress: 0 } };
   }
 
   const terrainMod = TERRAIN_TABLE[target.terrain].moveSpeedMultiplier;
   const weatherMod = WEATHER_TABLE[weather].landMoveMultiplier;
-  // Base ~3-7 hours depending on terrain/weather
-  const progressDelta = 9.5 * terrainMod * weatherMod;
+  const progressDelta = 11.5 * terrainMod * weatherMod;
   const nextProgress = unit.travelProgress + progressDelta;
 
   if (nextProgress >= 100) {
+    const remainingPath = unit.movePath ?? [];
+    const nextHop = remainingPath.length > 0 ? remainingPath[0] : undefined;
+    const restPath = remainingPath.length > 1 ? remainingPath.slice(1) : undefined;
     return {
       updated: {
         ...unit,
         nodeId: target.id,
-        targetNodeId: undefined,
+        targetNodeId: nextHop,
+        movePath: nextHop ? restPath : undefined,
         travelProgress: 0,
         entrenchment: 0,
       },
-      arrivedNode: target,
+      arrivedNode: nextHop ? undefined : target,
     };
   }
 
@@ -203,10 +214,10 @@ export function applyOrderToNavalForce(
 
   if (nextMission === 'BOMBARD') {
     if (targetNode && !isNavalPassable(targetNode)) {
-      // Coastal bombardment against a land node: remain at current anchorage and fire for 2 hours (8 ticks)
       return {
         ...tf,
         targetNodeId: undefined,
+        movePath: undefined,
         travelProgress: 0,
         mission: 'BOMBARD',
         bombardTargetNodeId: targetNode.id,
@@ -214,9 +225,14 @@ export function applyOrderToNavalForce(
       };
     }
     if (order.targetNodeId && order.targetNodeId !== tf.nodeId) {
+      const path = nodesById
+        ? findShortestPath(tf.nodeId, order.targetNodeId, nodesById, isNavalPassable)
+        : [order.targetNodeId];
+      const nextHop = path[0];
       return {
         ...tf,
-        targetNodeId: order.targetNodeId,
+        targetNodeId: nextHop,
+        movePath: path.length > 1 ? path.slice(1) : undefined,
         travelProgress: 0,
         mission: 'BOMBARD',
         bombardTargetNodeId: undefined,
@@ -226,6 +242,7 @@ export function applyOrderToNavalForce(
     return {
       ...tf,
       targetNodeId: undefined,
+      movePath: undefined,
       travelProgress: 0,
       mission: 'BOMBARD',
       bombardTargetNodeId: undefined,
@@ -234,10 +251,11 @@ export function applyOrderToNavalForce(
   }
 
   if (nextMission === 'AIR_STRIKE') {
-    // Designate strike target without forcing carriers onto hostile/land nodes
+    // Designate exact strike target hex without moving carriers off station
     return {
       ...tf,
       targetNodeId: undefined,
+      movePath: undefined,
       travelProgress: 0,
       mission: 'AIR_STRIKE',
       strikeTargetNodeId: order.targetNodeId,
@@ -245,11 +263,16 @@ export function applyOrderToNavalForce(
   }
 
   if (order.targetNodeId && order.targetNodeId !== tf.nodeId) {
+    const path = nodesById
+      ? findShortestPath(tf.nodeId, order.targetNodeId, nodesById, isNavalPassable)
+      : [order.targetNodeId];
+    const nextHop = path[0];
     return {
       ...tf,
-      targetNodeId: order.targetNodeId,
+      targetNodeId: nextHop,
+      movePath: path.length > 1 ? path.slice(1) : undefined,
       travelProgress: 0,
-      mission: nextMission,
+      mission: nextHop ? nextMission : 'IDLE',
       bombardTicksRemaining: undefined,
       bombardTargetNodeId: undefined,
       strikeTargetNodeId: undefined,
@@ -259,6 +282,7 @@ export function applyOrderToNavalForce(
   return {
     ...tf,
     targetNodeId: undefined,
+    movePath: undefined,
     travelProgress: 0,
     mission: nextMission,
     bombardTicksRemaining: undefined,
@@ -267,7 +291,11 @@ export function applyOrderToNavalForce(
   };
 }
 
-export function applyOrderToLandUnit(unit: LandUnit, order: PendingOrder): LandUnit {
+export function applyOrderToLandUnit(
+  unit: LandUnit,
+  order: PendingOrder,
+  nodesById?: Record<string, MapNode>
+): LandUnit {
   const postureMap: Record<string, LandPosture> = {
     DEFEND: 'DEFEND',
     ATTACK: 'ATTACK',
@@ -278,9 +306,14 @@ export function applyOrderToLandUnit(unit: LandUnit, order: PendingOrder): LandU
   const nextPosture = postureMap[order.orderType] ?? unit.posture;
 
   if (order.targetNodeId && order.targetNodeId !== unit.nodeId) {
+    const path = nodesById
+      ? findShortestPath(unit.nodeId, order.targetNodeId, nodesById, isLandPassable)
+      : [order.targetNodeId];
+    const nextHop = path[0];
     return {
       ...unit,
-      targetNodeId: order.targetNodeId,
+      targetNodeId: nextHop,
+      movePath: path.length > 1 ? path.slice(1) : undefined,
       travelProgress: 0,
       posture: nextPosture,
     };
@@ -289,6 +322,7 @@ export function applyOrderToLandUnit(unit: LandUnit, order: PendingOrder): LandU
   return {
     ...unit,
     targetNodeId: undefined,
+    movePath: undefined,
     travelProgress: 0,
     posture: nextPosture,
   };

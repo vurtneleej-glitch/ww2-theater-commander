@@ -1,9 +1,284 @@
-import type { ScenarioConfig } from '../../types/engine';
+import { offsetToAxial, populateHexNeighbors } from '../../engine/hexGrid';
+import type { MapNode, ScenarioConfig, TerrainType, NodeType, NodeController, NodeFacilities } from '../../types/engine';
+
+interface HexDef {
+  col: number;
+  row: number;
+  id?: string;
+  name: string;
+  shortLabel?: string;
+  type: NodeType;
+  terrain: TerrainType;
+  controller: NodeController;
+  supplyPool?: number;
+  isVictoryPoint?: boolean;
+  isMajorNode?: boolean;
+  facilities?: NodeFacilities;
+}
+
+const COLS = 7;
+const ROWS = 7;
+
+const NAMED_HEXES: HexDef[] = [
+  // Row 0 — Far North (Rabaul & The Slot)
+  {
+    col: 0,
+    row: 0,
+    id: 'rabaul_approach',
+    name: '拉包尔航道',
+    shortLabel: '拉包尔',
+    type: 'PORT',
+    terrain: 'SEA',
+    controller: 'AXIS',
+    supplyPool: 320,
+    isMajorNode: true,
+    facilities: { portCapacity: 80 },
+  },
+  { col: 1, row: 0, name: '槽海西北水道', shortLabel: '槽西北', type: 'SEA', terrain: 'STRAIT', controller: 'AXIS' },
+  {
+    col: 2,
+    row: 0,
+    id: 'slot_west',
+    name: '槽海西段',
+    shortLabel: '槽海西',
+    type: 'SEA',
+    terrain: 'STRAIT',
+    controller: 'NEUTRAL',
+    isMajorNode: true,
+  },
+  {
+    col: 4,
+    row: 0,
+    id: 'slot_east',
+    name: '槽海东段',
+    shortLabel: '槽海东',
+    type: 'SEA',
+    terrain: 'SEA',
+    controller: 'NEUTRAL',
+    isMajorNode: true,
+  },
+  {
+    col: 6,
+    row: 0,
+    id: 'santa_cruz',
+    name: '圣克鲁斯外海',
+    shortLabel: '圣克鲁斯',
+    type: 'SEA',
+    terrain: 'SEA',
+    controller: 'NEUTRAL',
+    isMajorNode: true,
+  },
+
+  // Row 1 — Northern Approaches & Savo Strait
+  { col: 0, row: 1, name: '拉包尔南口', type: 'SEA', terrain: 'SEA', controller: 'AXIS' },
+  { col: 1, row: 1, name: '新乔治亚水道', type: 'SEA', terrain: 'STRAIT', controller: 'NEUTRAL' },
+  { col: 2, row: 1, name: '铁底西口', type: 'SEA', terrain: 'STRAIT', controller: 'NEUTRAL' },
+  {
+    col: 3,
+    row: 1,
+    id: 'savo_strait',
+    name: '萨沃岛水道',
+    shortLabel: '萨沃水道',
+    type: 'SEA',
+    terrain: 'STRAIT',
+    controller: 'NEUTRAL',
+    isMajorNode: true,
+  },
+  { col: 4, row: 1, name: '图拉吉外海', shortLabel: '图拉吉海', type: 'SEA', terrain: 'SEA', controller: 'NEUTRAL' },
+
+  // Row 2 — Beachheads & Northern Coast
+  {
+    col: 1,
+    row: 2,
+    id: 'tassafaronga_sea',
+    name: '塔萨法隆加近海',
+    shortLabel: '塔萨锚地',
+    type: 'BEACHHEAD',
+    terrain: 'SEA',
+    controller: 'AXIS',
+    supplyPool: 45,
+    isMajorNode: true,
+    facilities: { portCapacity: 20 },
+  },
+  { col: 2, row: 2, name: '铁底湾西段', type: 'SEA', terrain: 'STRAIT', controller: 'NEUTRAL' },
+  { col: 3, row: 2, name: '铁底湾中段', shortLabel: '铁底湾', type: 'SEA', terrain: 'STRAIT', controller: 'NEUTRAL' },
+  {
+    col: 4,
+    row: 2,
+    id: 'lunga_anchorage',
+    name: '伦加锚地',
+    shortLabel: '伦加锚地',
+    type: 'BEACHHEAD',
+    terrain: 'SEA',
+    controller: 'ALLIES',
+    supplyPool: 65,
+    isMajorNode: true,
+    facilities: { portCapacity: 25 },
+  },
+  {
+    col: 6,
+    row: 2,
+    id: 'ironbottom_south',
+    name: '伦加外海',
+    shortLabel: '伦加外海',
+    type: 'SEA',
+    terrain: 'SEA',
+    controller: 'ALLIES',
+    isMajorNode: true,
+  },
+
+  // Row 3 — Guadalcanal North Shore (Land Frontline)
+  {
+    col: 1,
+    row: 3,
+    id: 'tassafaronga_camp',
+    name: '塔萨法隆加营地',
+    shortLabel: '塔萨营地',
+    type: 'LAND',
+    terrain: 'JUNGLE',
+    controller: 'AXIS',
+    supplyPool: 55,
+    isMajorNode: true,
+    facilities: { fortificationLevel: 1 },
+  },
+  {
+    col: 2,
+    row: 3,
+    id: 'matanikau_river',
+    name: '马坦尼考河',
+    shortLabel: '马坦尼考',
+    type: 'LAND',
+    terrain: 'JUNGLE',
+    controller: 'CONTESTED',
+    supplyPool: 20,
+    isMajorNode: true,
+  },
+  {
+    col: 3,
+    row: 3,
+    id: 'lunga_perimeter',
+    name: '伦加防线',
+    shortLabel: '伦加防线',
+    type: 'LAND',
+    terrain: 'PLAIN',
+    controller: 'ALLIES',
+    supplyPool: 75,
+    isMajorNode: true,
+    facilities: { fortificationLevel: 1 },
+  },
+  {
+    col: 4,
+    row: 3,
+    id: 'henderson_field',
+    name: '亨德森机场',
+    shortLabel: '亨德森',
+    type: 'LAND',
+    terrain: 'PLAIN',
+    controller: 'ALLIES',
+    supplyPool: 90,
+    isVictoryPoint: true,
+    isMajorNode: true,
+    facilities: {
+      airbase: {
+        name: '亨德森跑道（仙人掌航空队）',
+        integrity: 88,
+        aviationFuel: 82,
+        airRange: 3,
+        squadronPower: 70,
+      },
+      fortificationLevel: 1,
+    },
+  },
+  { col: 5, row: 3, name: '科利角', shortLabel: '科利角', type: 'LAND', terrain: 'PLAIN', controller: 'ALLIES', supplyPool: 25 },
+
+  // Row 4 — Guadalcanal Interior & Ridges
+  { col: 1, row: 4, name: '西部密林', type: 'LAND', terrain: 'JUNGLE', controller: 'AXIS', supplyPool: 15 },
+  {
+    col: 2,
+    row: 4,
+    id: 'jungle_south',
+    name: '南部丛林小道',
+    shortLabel: '南部丛林',
+    type: 'LAND',
+    terrain: 'JUNGLE',
+    controller: 'AXIS',
+    supplyPool: 30,
+    isMajorNode: true,
+  },
+  {
+    col: 3,
+    row: 4,
+    id: 'bloody_ridge',
+    name: '血岭高地',
+    shortLabel: '血岭高地',
+    type: 'LAND',
+    terrain: 'MOUNTAIN',
+    controller: 'ALLIES',
+    supplyPool: 45,
+    isMajorNode: true,
+    facilities: { fortificationLevel: 2 },
+  },
+  { col: 4, row: 4, name: '东岭森林', type: 'LAND', terrain: 'FOREST', controller: 'ALLIES', supplyPool: 20 },
+  { col: 5, row: 4, name: '东南丛林', type: 'LAND', terrain: 'JUNGLE', controller: 'ALLIES', supplyPool: 15 },
+
+  // Row 6 — Far South (Allied Coral Sea Base)
+  {
+    col: 6,
+    row: 6,
+    id: 'coral_sea',
+    name: '珊瑚海基地',
+    shortLabel: '珊瑚海',
+    type: 'PORT',
+    terrain: 'SEA',
+    controller: 'ALLIES',
+    supplyPool: 360,
+    isMajorNode: true,
+    facilities: { portCapacity: 80 },
+  },
+];
+
+function buildGuadalcanalHexNodes(): MapNode[] {
+  const byOffset = new Map<string, HexDef>();
+  for (const h of NAMED_HEXES) {
+    byOffset.set(`${h.col},${h.row}`, h);
+  }
+
+  const raw: MapNode[] = [];
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      const def = byOffset.get(`${col},${row}`);
+      const { q, r } = offsetToAxial(col, row);
+      const colChar = String.fromCharCode(65 + col);
+      const coordLabel = `${colChar}${row + 1}`;
+      const id = def?.id ?? `hex_${col}_${row}`;
+
+      raw.push({
+        id,
+        name: def?.name ?? `外海 ${coordLabel}`,
+        shortLabel: def?.shortLabel,
+        isMajorNode: def?.isMajorNode,
+        type: def?.type ?? 'SEA',
+        terrain: def?.terrain ?? 'SEA',
+        x: Math.round(((col + (row & 1 ? 0.5 : 0)) / COLS) * 100),
+        y: Math.round(((row + 0.5) / ROWS) * 100),
+        q,
+        r,
+        neighbors: [],
+        controller: def?.controller ?? (row === 6 && col >= 4 ? 'ALLIES' : 'NEUTRAL'),
+        supplyPool: def?.supplyPool ?? 0,
+        isVictoryPoint: def?.isVictoryPoint,
+        facilities: def?.facilities,
+      });
+    }
+  }
+
+  return populateHexNeighbors(raw);
+}
 
 export const guadalcanalScenario: ScenarioConfig = {
   id: 'guadalcanal-1942',
   title: '1942 瓜达尔卡纳尔',
-  subtitle: '所罗门群岛海陆空联合争夺战 · 一号标准剧本',
+  subtitle: '所罗门群岛海陆空联合争夺战 · 六角格战略沙盘',
   startDateISO: '1942-08-08T06:00:00Z',
   durationDays: 14,
   enabledDomains: ['LAND', 'NAVAL', 'AIR'],
@@ -14,208 +289,7 @@ export const guadalcanalScenario: ScenarioConfig = {
     FOG: 0,
     FREEZE: 0,
   },
-  nodes: [
-    // Sea & Port nodes
-    {
-      id: 'rabaul_approach',
-      name: '拉包尔航道',
-      type: 'PORT',
-      terrain: 'SEA',
-      x: 15,
-      y: 11,
-      neighbors: ['slot_west', 'tassafaronga_sea'],
-      controller: 'AXIS',
-      supplyPool: 320,
-      facilities: {
-        portCapacity: 80,
-      },
-    },
-    {
-      id: 'slot_west',
-      name: '槽海西段',
-      type: 'SEA',
-      terrain: 'STRAIT',
-      x: 41,
-      y: 11,
-      neighbors: ['rabaul_approach', 'slot_east', 'savo_strait', 'tassafaronga_sea'],
-      controller: 'NEUTRAL',
-      supplyPool: 0,
-    },
-    {
-      id: 'slot_east',
-      name: '槽海东段',
-      type: 'SEA',
-      terrain: 'SEA',
-      x: 68,
-      y: 11,
-      neighbors: ['slot_west', 'santa_cruz', 'savo_strait', 'lunga_anchorage'],
-      controller: 'NEUTRAL',
-      supplyPool: 0,
-    },
-    {
-      id: 'santa_cruz',
-      name: '圣克鲁斯外海',
-      type: 'SEA',
-      terrain: 'SEA',
-      x: 87,
-      y: 29,
-      neighbors: ['slot_east', 'ironbottom_south', 'coral_sea'],
-      controller: 'NEUTRAL',
-      supplyPool: 0,
-    },
-    {
-      id: 'savo_strait',
-      name: '萨沃岛水道',
-      type: 'SEA',
-      terrain: 'STRAIT',
-      x: 46,
-      y: 29,
-      neighbors: ['slot_west', 'slot_east', 'tassafaronga_sea', 'lunga_anchorage'],
-      controller: 'NEUTRAL',
-      supplyPool: 0,
-    },
-    {
-      id: 'tassafaronga_sea',
-      name: '塔萨法隆加近海',
-      type: 'BEACHHEAD',
-      terrain: 'SEA',
-      x: 18,
-      y: 39,
-      neighbors: ['rabaul_approach', 'slot_west', 'savo_strait', 'tassafaronga_camp'],
-      controller: 'AXIS',
-      supplyPool: 45,
-      facilities: {
-        portCapacity: 20,
-      },
-    },
-    {
-      id: 'lunga_anchorage',
-      name: '伦加锚地',
-      type: 'BEACHHEAD',
-      terrain: 'SEA',
-      x: 61,
-      y: 41,
-      neighbors: ['slot_east', 'savo_strait', 'ironbottom_south', 'lunga_perimeter'],
-      controller: 'ALLIES',
-      supplyPool: 65,
-      facilities: {
-        portCapacity: 25,
-      },
-    },
-    {
-      id: 'ironbottom_south',
-      name: '伦加外海',
-      type: 'SEA',
-      terrain: 'SEA',
-      x: 83,
-      y: 51,
-      neighbors: ['santa_cruz', 'lunga_anchorage', 'coral_sea'],
-      controller: 'ALLIES',
-      supplyPool: 0,
-    },
-    {
-      id: 'coral_sea',
-      name: '珊瑚海基地',
-      type: 'PORT',
-      terrain: 'SEA',
-      x: 86,
-      y: 87,
-      neighbors: ['santa_cruz', 'ironbottom_south'],
-      controller: 'ALLIES',
-      supplyPool: 360,
-      facilities: {
-        portCapacity: 80,
-      },
-    },
-
-    // Guadalcanal Island Land nodes
-    {
-      id: 'tassafaronga_camp',
-      name: '塔萨法隆加营地',
-      type: 'LAND',
-      terrain: 'JUNGLE',
-      x: 18,
-      y: 63,
-      neighbors: ['tassafaronga_sea', 'matanikau_river', 'jungle_south'],
-      controller: 'AXIS',
-      supplyPool: 55,
-      facilities: {
-        fortificationLevel: 1,
-      },
-    },
-    {
-      id: 'matanikau_river',
-      name: '马坦尼考河',
-      type: 'LAND',
-      terrain: 'JUNGLE',
-      x: 38,
-      y: 63,
-      neighbors: ['tassafaronga_camp', 'lunga_perimeter', 'jungle_south', 'bloody_ridge'],
-      controller: 'CONTESTED',
-      supplyPool: 20,
-    },
-    {
-      id: 'lunga_perimeter',
-      name: '伦加防线',
-      type: 'LAND',
-      terrain: 'PLAIN',
-      x: 58,
-      y: 63,
-      neighbors: ['lunga_anchorage', 'matanikau_river', 'henderson_field', 'bloody_ridge'],
-      controller: 'ALLIES',
-      supplyPool: 75,
-      facilities: {
-        fortificationLevel: 1,
-      },
-    },
-    {
-      id: 'henderson_field',
-      name: '亨德森机场',
-      type: 'LAND',
-      terrain: 'PLAIN',
-      x: 66,
-      y: 78,
-      neighbors: ['lunga_perimeter', 'bloody_ridge'],
-      controller: 'ALLIES',
-      supplyPool: 90,
-      isVictoryPoint: true,
-      facilities: {
-        airbase: {
-          name: '亨德森跑道（仙人掌航空队）',
-          integrity: 88,
-          aviationFuel: 82,
-          airRange: 2,
-          squadronPower: 70,
-        },
-        fortificationLevel: 1,
-      },
-    },
-    {
-      id: 'bloody_ridge',
-      name: '血岭高地',
-      type: 'LAND',
-      terrain: 'MOUNTAIN',
-      x: 48,
-      y: 84,
-      neighbors: ['matanikau_river', 'lunga_perimeter', 'henderson_field', 'jungle_south'],
-      controller: 'ALLIES',
-      supplyPool: 45,
-      facilities: {
-        fortificationLevel: 2,
-      },
-    },
-    {
-      id: 'jungle_south',
-      name: '南部丛林小道',
-      type: 'LAND',
-      terrain: 'JUNGLE',
-      x: 28,
-      y: 84,
-      neighbors: ['tassafaronga_camp', 'matanikau_river', 'bloody_ridge'],
-      controller: 'AXIS',
-      supplyPool: 30,
-    },
-  ],
+  nodes: buildGuadalcanalHexNodes(),
   generals: [
     // Allies
     {
@@ -287,7 +361,7 @@ export const guadalcanalScenario: ScenarioConfig = {
     },
   ],
   navalForces: [
-    // Allies
+    // Allies — Fletcher (CARRIER_ACE) properly leads the CV task force; Halsey leads the cruiser/transport group
     {
       id: 'tf_16',
       name: 'TF-16 航母特混舰队',
@@ -295,7 +369,7 @@ export const guadalcanalScenario: ScenarioConfig = {
       nodeId: 'coral_sea',
       travelProgress: 0,
       mission: 'IDLE',
-      generalId: 'gen_halsey',
+      generalId: 'gen_fletcher',
       intelLevel: 3,
       ships: [
         {
@@ -354,7 +428,7 @@ export const guadalcanalScenario: ScenarioConfig = {
       nodeId: 'lunga_anchorage',
       travelProgress: 0,
       mission: 'IDLE',
-      generalId: 'gen_fletcher',
+      generalId: 'gen_halsey',
       intelLevel: 3,
       ships: [
         {
